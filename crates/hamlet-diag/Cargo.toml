@@ -1,0 +1,11 @@
+[package]
+name = "hamlet-diag"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+hamlet-vk = { path = "../hamlet-vk" }
+serde.workspace = true
+windows-sys.workspace = true

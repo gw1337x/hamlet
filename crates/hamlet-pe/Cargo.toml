@@ -1,0 +1,9 @@
+[package]
+name = "hamlet-pe"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2 = "1"
+serde.workspace = true
+thiserror.workspace = true

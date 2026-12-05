@@ -1,0 +1,554 @@
+#version 460
+// Hamlet: inline GPU compute BLAS leaf vertex refit (+ optional out-of-place metadata copy)
+// for BVH4 BUILT_AS_MAGIC (0x3456_4248) trees. Translates every guest VA through VkPageTable
+// so Frame N GPU-skinned vertices are read directly and written directly into ReBAR VRAM or
+// host-imported pages with zero CPU stall.
+//
+// Supported vertex formats (matching bvh.rs CachedGeom::vertex_pos):
+//   2, 6 : R32G32B32[A32]_FLOAT (12+ B)
+//   10   : R16G16B16A16_FLOAT (8+ B)
+//   13   : R16G16B16A16_SNORM (8+ B)
+//   16   : U24/U24/U16 UNORM with 36-byte V16QuantHeader at [vb_gva - 0x24 .. vb_gva) (orig at -0x20, scale at -0x10; 8+ B)
+//
+// Supported index formats (matching bvh.rs CachedGeom::tri_indices):
+//   0      : sequential [3*p, 3*p+1, 3*p+2]
+//   53     : Xbox MeshletIbTable (when meshlet_count > 0) or plain R16_UINT (when meshlet_count == 0)
+//   57     : R16_UINT
+//   39, 42 : R32_UINT
+//
+// mode 0: 1 thread per triangle leaf across all jobs in the batch (updates v0..v3 + meta30/prim/tri_id).
+// mode 1: 1 thread per dword across out-of-place jobs (src_gva != dst_gva): copies [0..leaf_off)
+//         (header + parent table) and each Box32's children[4] header ([int_off + ni*128 + 0..16)).
+//
+// Build: glslc --target-env=vulkan1.4 -O -o bvh_refit_leaves.spv bvh_refit_leaves.comp
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+const uint TABLE_PAGES = 1048576u; // 1 << 20 (64 GiB guest space)
+const uint64_t GUEST_SPACE_BYTES = 1ul << 36;      // 64 GiB (32 x 2 GiB chunks)
+const uint64_t LOW_GUARD_BYTES   = 16ul << 20;     // [0, 16 MiB) low guard band
+const uint64_t POISON_START      = 0xF0000000ul;   // [0xF000_0000, 4 GiB) poison window
+const uint64_t POISON_END        = 0x100000000ul;
+const uint64_t SPARSE_CHUNK_SIZE = 0x80000000ul;   // 2 GiB per Sparse VA Chunk
+const uint64_t SPARSE_CHUNK_MASK = 0x7FFFFFFFul;
+
+struct BlasJob {
+    uint64_t dst_gva;
+    uint64_t src_gva;
+    uint     leaf_off;
+    uint     int_off;
+    uint     parents_off;
+    uint     nleaf;
+    uint     nbox;
+    uint     leaf_base;
+    uint     box_base;
+    uint     geom_base;
+    uint     geom_count;
+    uint     copy_base;
+    uint     copy_words;
+    uint     _pad;
+    uint64_t hw_verts_bda;
+    uint64_t hw_leaf_slots_bda;
+};
+
+struct BlasGeom {
+    uint64_t vb_gva;
+    uint64_t ib_gva;
+    uint64_t xform_gva;
+    uint     vb_stride;
+    uint     vertex_count;
+    uint     index_count;         // total_tris when meshlet_count > 0
+    uint     index_format;        // 0 = seq, 53 = meshlet/u16, 57 = u16, 39|42 = u32
+    uint     vertex_format;       // 2|6 = f32x3, 10 = f16x4, 13 = i16x4_snorm, 16 = u24u24u16_quant
+    uint     flags;               // bit 0 = opaque
+    uint     meshlet_base;        // offset into meshlets[] (uvec2: x=first_tri, y=first_vert)
+    uint     meshlet_count;       // 0 if non-meshlet
+    uint     meshlet_tris_off;    // byte offset from ib_gva
+    uint     meshlet_vremap_off;  // byte offset from ib_gva
+    uint     meshlet_total_mverts;
+    uint     _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer PtBuf { uint64_t e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer JobBuf { BlasJob j[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer GeomBuf { BlasGeom g[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer MeshletBuf { uvec2 m[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer LeafSlotBuf { uvec2 s[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float f[]; };
+
+const uint64_t HW_TRI_STRIDE_BYTES = 36ul;
+const uint HW_SLOT_NONE = 0xFFFFFFFFu;
+
+void write_hw_tri(uint64_t base_bda, uint slot, bool valid, vec3 p0, vec3 p1, vec3 p2) {
+    if (slot == HW_SLOT_NONE) {
+        return;
+    }
+    F32Buf hb = F32Buf(base_bda + uint64_t(slot) * HW_TRI_STRIDE_BYTES);
+    if (valid) {
+        hb.f[0] = p0.x; hb.f[1] = p0.y; hb.f[2] = p0.z;
+        hb.f[3] = p1.x; hb.f[4] = p1.y; hb.f[5] = p1.z;
+        hb.f[6] = p2.x; hb.f[7] = p2.y; hb.f[8] = p2.z;
+    } else {
+        hb.f[0] = 0.0; hb.f[1] = 0.0; hb.f[2] = 0.0;
+        hb.f[3] = 0.0; hb.f[4] = 0.0; hb.f[5] = 0.0;
+        hb.f[6] = 0.0; hb.f[7] = 0.0; hb.f[8] = 0.0;
+    }
+}
+
+layout(push_constant, std430) uniform Pc {
+    uint64_t pt_bda;
+    uint64_t null_bda;
+    uint64_t sink_bda;
+    uint64_t jobs_bda;
+    uint64_t geoms_bda;
+    uint64_t meshlets_bda;
+    uint     job_count;
+    uint     total_threads;
+    uint     mode;
+    uint     _pad;
+} pc;
+
+uint64_t pt_translate_bytes(uint64_t gva, uint64_t bytes) {
+    if (pc.null_bda == 0ul) {
+        // Sparse VA 256-byte Chunk Table mode (ADR 0002): reject guard/poison/OOB and
+        // any multi-byte span that would overrun a 2 GiB chunk boundary or cross into poison.
+        if (gva < LOW_GUARD_BYTES || gva >= GUEST_SPACE_BYTES) {
+            return 0ul;
+        }
+        if (gva >= POISON_START && gva < POISON_END) {
+            return 0ul;
+        }
+        if (gva < POISON_START && gva + bytes > POISON_START) {
+            return 0ul;
+        }
+        uint64_t off = gva & SPARSE_CHUNK_MASK;
+        if (off + bytes > SPARSE_CHUNK_SIZE) {
+            return 0ul;
+        }
+        uint64_t base = PtBuf(pc.pt_bda).e[uint(gva >> 31)];
+        if (base == 0ul) {
+            return 0ul;
+        }
+        return base + off;
+    }
+    uint64_t page = gva >> 16;
+    if (page >= uint64_t(TABLE_PAGES)) {
+        return 0ul;
+    }
+    uint64_t entry = PtBuf(pc.pt_bda).e[uint(page)];
+    // Strip low tag bits [1:0] and high CONTIG_RUN bits [63:58] (VkPageTable::ENTRY_ADDR_MASK).
+    uint64_t base = entry & 0x0000FFFFFFFFFFFCul;
+    if (base == 0ul || base == pc.null_bda || base == pc.sink_bda) {
+        return 0ul;
+    }
+    return base + (gva & 0xFFFFul);
+}
+
+uint64_t pt_translate(uint64_t gva) {
+    return pt_translate_bytes(gva, 4ul);
+}
+
+bool is_finite3(vec3 v) {
+    return !any(isnan(v)) && !any(isinf(v));
+}
+
+bool pt_load_u32_ok(uint64_t gva, out uint val) {
+    uint64_t p = pt_translate(gva);
+    if (p == 0ul) {
+        val = 0u;
+        return false;
+    }
+    val = U32Buf(p).w[0];
+    return true;
+}
+
+bool pt_load_f32_ok(uint64_t gva, out float val) {
+    uint u;
+    if (!pt_load_u32_ok(gva, u)) {
+        val = 0.0;
+        return false;
+    }
+    val = uintBitsToFloat(u);
+    return true;
+}
+
+bool pt_load_u16_ok(uint64_t gva, out uint val) {
+    uint64_t aligned = gva & ~3ul;
+    uint w;
+    if (!pt_load_u32_ok(aligned, w)) {
+        val = 0u;
+        return false;
+    }
+    val = ((gva & 2ul) != 0ul) ? (w >> 16) : (w & 0xFFFFu);
+    return true;
+}
+
+bool pt_load_u32x2_ok(uint64_t va, out uvec2 val) {
+    // In sparse Chunk Table mode (`pc.null_bda == 0ul`), 64 KiB seams inside a 2 GiB chunk are
+    // hardware-contiguous, so only a 2 GiB chunk tail falls back to per-dword loads.
+    bool fast_contig = (pc.null_bda == 0ul)
+        ? ((va & SPARSE_CHUNK_MASK) <= (SPARSE_CHUNK_SIZE - 8ul))
+        : ((va & 0xFFFFul) <= 0xFFF8ul);
+    if (fast_contig) {
+        uint64_t bp = pt_translate_bytes(va, 8ul);
+        if (bp == 0ul) {
+            val = uvec2(0u);
+            return false;
+        }
+        U32Buf ub = U32Buf(bp);
+        val = uvec2(ub.w[0], ub.w[1]);
+        return true;
+    }
+    uint w0, w1;
+    if (!pt_load_u32_ok(va, w0) || !pt_load_u32_ok(va + 4ul, w1)) {
+        val = uvec2(0u);
+        return false;
+    }
+    val = uvec2(w0, w1);
+    return true;
+}
+
+bool load_vertex(BlasGeom g, uint vi, vec3 v16_orig, vec3 v16_scale, out vec3 p) {
+    p = vec3(0.0);
+    if (g.vb_gva == 0ul || vi >= g.vertex_count) {
+        return false;
+    }
+    uint64_t va = g.vb_gva + uint64_t(vi) * uint64_t(g.vb_stride);
+    if (g.vertex_format == 16u) {
+        uvec2 dw;
+        if (!pt_load_u32x2_ok(va, dw)) return false;
+        float q0 = float(dw.x >> 8);
+        float q1 = float(((dw.y & 0xFFFFu) << 8) | (dw.x & 0xFFu));
+        float q2 = float(dw.y >> 16);
+        p = v16_orig + vec3(q0, q1, q2) * v16_scale;
+    } else if (g.vertex_format == 10u) {
+        uvec2 dw;
+        if (!pt_load_u32x2_ok(va, dw)) return false;
+        vec2 xy = unpackHalf2x16(dw.x);
+        vec2 zw = unpackHalf2x16(dw.y);
+        p = vec3(xy.x, xy.y, zw.x);
+    } else if (g.vertex_format == 13u) {
+        uvec2 dw;
+        if (!pt_load_u32x2_ok(va, dw)) return false;
+        vec2 xy = unpackSnorm2x16(dw.x);
+        vec2 zw = unpackSnorm2x16(dw.y);
+        p = vec3(xy.x, xy.y, zw.x);
+    } else {
+        // vertex_format == 6 (R32G32B32_FLOAT) or 2 (R32G32B32A32_FLOAT)
+        bool fast_v3 = (pc.null_bda == 0ul)
+            ? ((va & SPARSE_CHUNK_MASK) <= (SPARSE_CHUNK_SIZE - 12ul))
+            : ((va & 0xFFFFul) <= 0xFFF4ul);
+        if (fast_v3) {
+            uint64_t bp = pt_translate_bytes(va, 12ul);
+            if (bp == 0ul) return false;
+            F32Buf fb = F32Buf(bp);
+            p = vec3(fb.f[0], fb.f[1], fb.f[2]);
+        } else {
+            float fx, fy, fz;
+            if (!pt_load_f32_ok(va, fx) || !pt_load_f32_ok(va + 4ul, fy) || !pt_load_f32_ok(va + 8ul, fz)) {
+                return false;
+            }
+            p = vec3(fx, fy, fz);
+        }
+    }
+    if (g.xform_gva != 0ul) {
+        vec3 res;
+        for (uint r = 0u; r < 3u; r++) {
+            uint64_t row_va = g.xform_gva + uint64_t(r) * 16ul;
+            float m0, m1, m2, m3;
+            if (!pt_load_f32_ok(row_va, m0)
+                || !pt_load_f32_ok(row_va + 4ul, m1)
+                || !pt_load_f32_ok(row_va + 8ul, m2)
+                || !pt_load_f32_ok(row_va + 12ul, m3)) {
+                return false;
+            }
+            res[r] = m0 * p.x + m1 * p.y + m2 * p.z + m3;
+        }
+        p = res;
+    }
+    return is_finite3(p);
+}
+
+bool fetch_tri_indices(BlasGeom g, uint prim, out uvec3 ix) {
+    if (g.meshlet_count > 0u) {
+        if (g.ib_gva == 0ul || prim >= g.index_count) {
+            return false;
+        }
+        MeshletBuf mb = MeshletBuf(pc.meshlets_bda);
+        uint guess = prim >> 7;
+        uint m = 0u;
+        if (guess < g.meshlet_count
+            && mb.m[g.meshlet_base + guess].x <= prim
+            && (guess + 1u == g.meshlet_count || prim < mb.m[g.meshlet_base + guess + 1u].x)) {
+            m = guess;
+        } else {
+            uint lo = 0u;
+            uint hi = g.meshlet_count;
+            while (lo + 1u < hi) {
+                uint mid = (lo + hi) >> 1;
+                if (mb.m[g.meshlet_base + mid].x <= prim) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            m = lo;
+        }
+        uint w;
+        if (!pt_load_u32_ok(g.ib_gva + uint64_t(g.meshlet_tris_off) + uint64_t(prim) * 4ul, w)) {
+            return false;
+        }
+        uint vbase = mb.m[g.meshlet_base + m].y;
+        uint r0 = vbase + (w & 0x7Fu);
+        uint r1 = vbase + ((w >> 7) & 0x7Fu);
+        uint r2 = vbase + ((w >> 14) & 0x7Fu);
+        if (r0 >= g.meshlet_total_mverts || r1 >= g.meshlet_total_mverts || r2 >= g.meshlet_total_mverts) {
+            return false;
+        }
+        uint64_t vr = g.ib_gva + uint64_t(g.meshlet_vremap_off);
+        uint i0, i1, i2;
+        if (!pt_load_u16_ok(vr + uint64_t(r0) * 2ul, i0)
+            || !pt_load_u16_ok(vr + uint64_t(r1) * 2ul, i1)
+            || !pt_load_u16_ok(vr + uint64_t(r2) * 2ul, i2)) {
+            return false;
+        }
+        ix = uvec3(i0, i1, i2);
+        return true;
+    }
+
+    uint base = prim * 3u;
+    if (g.index_format == 0u) {
+        if (base + 2u >= g.vertex_count) return false;
+        ix = uvec3(base, base + 1u, base + 2u);
+        return true;
+    }
+    if (g.ib_gva == 0ul || base + 2u >= g.index_count) {
+        return false;
+    }
+    if (g.index_format == 57u || g.index_format == 53u) {
+        uint64_t off = g.ib_gva + uint64_t(prim) * 6ul;
+        uint i0, i1, i2;
+        if (!pt_load_u16_ok(off, i0) || !pt_load_u16_ok(off + 2ul, i1) || !pt_load_u16_ok(off + 4ul, i2)) {
+            return false;
+        }
+        ix = uvec3(i0, i1, i2);
+        return true;
+    }
+    if (g.index_format == 39u || g.index_format == 42u) {
+        uint64_t off = g.ib_gva + uint64_t(prim) * 12ul;
+        uint i0, i1, i2;
+        if (!pt_load_u32_ok(off, i0) || !pt_load_u32_ok(off + 4ul, i1) || !pt_load_u32_ok(off + 8ul, i2)) {
+            return false;
+        }
+        ix = uvec3(i0, i1, i2);
+        return true;
+    }
+    return false;
+}
+
+uint find_job_by_leaf(uint tid) {
+    JobBuf jb = JobBuf(pc.jobs_bda);
+    uint lo = 0u;
+    uint hi = pc.job_count;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (jb.j[mid].leaf_base <= tid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+uint find_job_by_copy(uint tid) {
+    JobBuf jb = JobBuf(pc.jobs_bda);
+    uint lo = 0u;
+    uint hi = pc.job_count;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (jb.j[mid].copy_base <= tid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.total_threads || pc.job_count == 0u) {
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Out-of-place metadata copy: [0..leaf_off) header + parent table, then nbox * 4 child ptrs.
+        uint ji = find_job_by_copy(tid);
+        BlasJob job = JobBuf(pc.jobs_bda).j[ji];
+        uint wi = tid - job.copy_base;
+        if (wi >= job.copy_words || job.src_gva == job.dst_gva) {
+            return;
+        }
+        uint hdr_words = job.leaf_off >> 2;
+        uint64_t byte_off;
+        if (wi < hdr_words) {
+            byte_off = uint64_t(wi) * 4ul;
+        } else {
+            uint cw = wi - hdr_words;
+            uint ni = cw >> 2;
+            uint lane = cw & 3u;
+            byte_off = uint64_t(job.int_off) + uint64_t(ni) * 128ul + uint64_t(lane) * 4ul;
+        }
+        uint64_t sp = pt_translate(job.src_gva + byte_off);
+        uint64_t dp = pt_translate(job.dst_gva + byte_off);
+        if (sp != 0ul && dp != 0ul) {
+            U32Buf(dp).w[0] = U32Buf(sp).w[0];
+        }
+        return;
+    }
+
+    // mode 0: update leaf vertices (+ metadata for out-of-place / opaque flag).
+    uint ji = find_job_by_leaf(tid);
+    BlasJob job = JobBuf(pc.jobs_bda).j[ji];
+    uint li = tid - job.leaf_base;
+    if (li >= job.nleaf) {
+        return;
+    }
+
+    uint64_t leaf_byte_off = uint64_t(job.leaf_off) + uint64_t(li) * 64ul;
+    uint64_t src_lp = pt_translate_bytes(job.src_gva + leaf_byte_off, 64ul);
+    uint64_t dst_lp = (job.dst_gva == job.src_gva) ? src_lp : pt_translate_bytes(job.dst_gva + leaf_byte_off, 64ul);
+    if (src_lp == 0ul || dst_lp == 0ul) {
+        return;
+    }
+
+    U32Buf src_u = U32Buf(src_lp);
+    uint meta30 = src_u.w[12];
+    uint prim0 = src_u.w[13];
+    uint prim1 = src_u.w[14];
+    uint geom_idx = meta30 >> 8;
+    bool has_tri1 = (meta30 & 0x80u) != 0u;
+
+    if (geom_idx >= job.geom_count) {
+        return;
+    }
+    BlasGeom g = GeomBuf(pc.geoms_bda).g[job.geom_base + geom_idx];
+
+    // For vtx_fmt == 16, read live Frame N V16QuantHeader [vb_gva - 0x20 .. vb_gva - 0x04) ONCE
+    // per leaf (so even GPU-updated quantization bounds are 100% Frame N exact!).
+    vec3 v16_orig = vec3(0.0);
+    vec3 v16_scale = vec3(0.0);
+    bool v16_ok = true;
+    if (g.vertex_format == 16u) {
+        if (g.vb_gva < 0x24ul) {
+            v16_ok = false;
+        } else {
+            uint64_t h = g.vb_gva - 0x20ul;
+            float ox, oy, oz, sx, sy, sz;
+            v16_ok = pt_load_f32_ok(h, ox)
+                && pt_load_f32_ok(h + 4ul, oy)
+                && pt_load_f32_ok(h + 8ul, oz)
+                && pt_load_f32_ok(h + 16ul, sx)
+                && pt_load_f32_ok(h + 20ul, sy)
+                && pt_load_f32_ok(h + 24ul, sz);
+            v16_orig = vec3(ox, oy, oz);
+            v16_scale = vec3(sx, sy, sz);
+            v16_ok = v16_ok && is_finite3(v16_orig) && is_finite3(v16_scale);
+        }
+    }
+
+    vec3 out_v[4];
+    out_v[0] = vec3(0.0);
+    out_v[1] = vec3(0.0);
+    out_v[2] = vec3(0.0);
+    out_v[3] = vec3(0.0);
+    bool out_has_tri1 = false;
+
+    uvec3 i0;
+    vec3 a[3];
+    bool tri0_valid = v16_ok
+        && fetch_tri_indices(g, prim0, i0)
+        && load_vertex(g, i0.x, v16_orig, v16_scale, a[0])
+        && load_vertex(g, i0.y, v16_orig, v16_scale, a[1])
+        && load_vertex(g, i0.z, v16_orig, v16_scale, a[2]);
+
+    if (tri0_valid) {
+        out_v[0] = a[0];
+        out_v[1] = a[1];
+        out_v[2] = a[2];
+        out_v[3] = a[2];
+
+        if (has_tri1) {
+            uvec3 i1;
+            vec3 b[3];
+            if (fetch_tri_indices(g, prim1, i1)
+                && load_vertex(g, i1.x, v16_orig, v16_scale, b[0])
+                && load_vertex(g, i1.y, v16_orig, v16_scale, b[1])
+                && load_vertex(g, i1.z, v16_orig, v16_scale, b[2])) {
+                bool matched = false;
+                // Consistent-winding shared-edge match (mirrors pack_tri_pair_opts):
+                // tri0 = (v0, v1, v2) = (a[k0], a[k1], a[k2]), tri1 = (v1, v3, v2) = (b[m0], b[m1], b[m2]).
+                for (uint k0 = 0u; k0 < 3u && !matched; k0++) {
+                    uint k1 = (k0 + 1u) % 3u;
+                    uint k2 = (k0 + 2u) % 3u;
+                    for (uint m0 = 0u; m0 < 3u && !matched; m0++) {
+                        uint m1 = (m0 + 1u) % 3u;
+                        uint m2 = (m0 + 2u) % 3u;
+                        if (i0[k1] == i1[m0] && i0[k2] == i1[m2]) {
+                            out_v[0] = a[k0];
+                            out_v[1] = a[k1];
+                            out_v[2] = a[k2];
+                            out_v[3] = b[m1];
+                            matched = true;
+                        }
+                    }
+                }
+                if (!matched) {
+                    for (uint k0 = 0u; k0 < 3u && !matched; k0++) {
+                        uint k1 = (k0 + 1u) % 3u;
+                        uint k2 = (k0 + 2u) % 3u;
+                        for (uint m0 = 0u; m0 < 3u && !matched; m0++) {
+                            uint m1 = (m0 + 1u) % 3u;
+                            uint m2 = (m0 + 2u) % 3u;
+                            bool s1 = (i0[k1] == i1[m0]) || (a[k1] == b[m0]);
+                            bool s2 = (i0[k2] == i1[m2]) || (a[k2] == b[m2]);
+                            if (s1 && s2) {
+                                out_v[0] = a[k0];
+                                out_v[1] = a[k1];
+                                out_v[2] = a[k2];
+                                out_v[3] = b[m1];
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+                out_has_tri1 = matched;
+            }
+        }
+    }
+
+    if (job.hw_verts_bda != 0ul && job.hw_leaf_slots_bda != 0ul) {
+        uvec2 slots = LeafSlotBuf(job.hw_leaf_slots_bda).s[li];
+        // Write exact leaf-order vertices `(v0,v1,v2)` and `(v1,v3,v2)` matching
+        // `hw_blas_job_from_guest_blas` and `leaf_map` 1:1.
+        write_hw_tri(job.hw_verts_bda, slots.x, tri0_valid, out_v[0], out_v[1], out_v[2]);
+        write_hw_tri(job.hw_verts_bda, slots.y, out_has_tri1, out_v[1], out_v[3], out_v[2]);
+    }
+
+    F32Buf dst_f = F32Buf(dst_lp);
+    dst_f.f[0]  = out_v[0].x; dst_f.f[1]  = out_v[0].y; dst_f.f[2]  = out_v[0].z;
+    dst_f.f[3]  = out_v[1].x; dst_f.f[4]  = out_v[1].y; dst_f.f[5]  = out_v[1].z;
+    dst_f.f[6]  = out_v[2].x; dst_f.f[7]  = out_v[2].y; dst_f.f[8]  = out_v[2].z;
+    dst_f.f[9]  = out_v[3].x; dst_f.f[10] = out_v[3].y; dst_f.f[11] = out_v[3].z;
+
+    uint new_meta30 = (geom_idx << 8) | (out_has_tri1 ? 0x80u : 0u) | ((g.flags & 1u) != 0u ? 1u : 0u);
+    U32Buf dst_u = U32Buf(dst_lp);
+    dst_u.w[12] = new_meta30;
+    dst_u.w[13] = prim0;
+    dst_u.w[14] = prim1;
+    dst_u.w[15] = 0x00000909u;
+}

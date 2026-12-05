@@ -1,0 +1,23 @@
+[package]
+name = "hamlet-hle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hamlet-d3d12x = { path = "../hamlet-d3d12x" }
+hamlet-ir = { path = "../hamlet-ir" }
+hamlet-pe = { path = "../hamlet-pe" }
+hamlet-rdna = { path = "../hamlet-rdna" }
+hamlet-spv = { path = "../hamlet-spv" }
+hamlet-vk = { path = "../hamlet-vk" }
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+flate2 = "1"
+
+[[bin]]
+name = "hamlet-cli"
+path = "src/main.rs"

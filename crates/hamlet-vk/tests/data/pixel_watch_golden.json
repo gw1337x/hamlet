@@ -1,0 +1,3 @@
+{"schema":"hamlet.pixel_watch/1","frame":2191,"ref_extent":[1280,720],"dropped":3,"pixels":[{"x":1280,"y":720}],"entries":[
+{"cmd":7761,"seq":12,"when":"after","kind":"draw-indexed","pso":"0x258bddcc4a0","shaders":{"vs":"5dc15bee0b3a8ffb","ps":"0f48228dfb0b2e47"},"work":"draw \"x\"","targets":[{"role":"rtv0","key":"0x2558ec01b20","vk_format":97,"dxgi":10,"extent":[1280,720],"texels":[{"x":1280,"y":720,"tx":640,"ty":360,"raw":"003c004000380034"}]},{"role":"dsv","key":"0x2558ec01c00","vk_format":126,"dxgi":40,"extent":[1280,720],"texels":[{"x":1280,"y":720,"tx":640,"ty":360,"raw":"0000803e"}]}],"hits":{"srv-fallback":2,"uav-fallback":0}}
+]}

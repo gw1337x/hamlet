@@ -1,0 +1,16 @@
+[package]
+name = "hamlet-m1-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+hamlet-diag = { path = "../hamlet-diag" }
+hamlet-ir = { path = "../hamlet-ir" }
+hamlet-mem = { path = "../hamlet-mem" }
+hamlet-rdna = { path = "../hamlet-rdna" }
+hamlet-spv = { path = "../hamlet-spv" }
+hamlet-vk = { path = "../hamlet-vk" }
+serde.workspace = true
+serde_json.workspace = true

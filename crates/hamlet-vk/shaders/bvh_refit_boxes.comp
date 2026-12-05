@@ -1,0 +1,322 @@
+#version 460
+// Hamlet: inline GPU compute bottom-up Box32 AABB refit for BVH4 BUILT_AS_MAGIC (0x3456_4248)
+// BLAS (`is_tlas == 0`) and TLAS (`is_tlas == 1`) trees.
+// Uses Karras/Lauterbach atomic-arrival traversal via the BUILT_AS_MAGIC parent pointer table.
+//
+// Build: glslc --target-env=vulkan1.4 -O -o bvh_refit_boxes.spv bvh_refit_boxes.comp
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+const uint TABLE_PAGES = 1048576u; // 1 << 20 (64 GiB guest space)
+const uint64_t GUEST_SPACE_BYTES = 1ul << 36;      // 64 GiB (32 x 2 GiB chunks)
+const uint64_t LOW_GUARD_BYTES   = 16ul << 20;     // [0, 16 MiB) low guard band
+const uint64_t POISON_START      = 0xF0000000ul;   // [0xF000_0000, 4 GiB) poison window
+const uint64_t POISON_END        = 0x100000000ul;
+const uint64_t SPARSE_CHUNK_SIZE = 0x80000000ul;   // 2 GiB per Sparse VA Chunk
+const uint64_t SPARSE_CHUNK_MASK = 0x7FFFFFFFul;
+const uint BUILT_AS_MAGIC = 0x34564248u;
+const uint BVH_INVALID_NODE = 0xFFFFFFFFu;
+
+struct BoxJob {
+    uint64_t as_gva;
+    uint     leaf_off;
+    uint     int_off;
+    uint     parents_off;
+    uint     nbox;
+    uint     box_base;
+    uint     _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer PtBuf { uint64_t e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BoxJobBuf { BoxJob j[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CohU32Buf { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CohF32Buf { float f[]; };
+
+layout(push_constant, std430) uniform Pc {
+    uint64_t pt_bda;
+    uint64_t null_bda;
+    uint64_t sink_bda;
+    uint64_t jobs_bda;
+    uint64_t counters_bda;
+    uint64_t aabbs_bda;
+    uint     job_count;
+    uint     total_boxes;
+    uint     is_tlas;
+    uint     _pad;
+} pc;
+
+uint64_t pt_translate_bytes(uint64_t gva, uint64_t bytes) {
+    if (pc.null_bda == 0ul) {
+        // Sparse VA 256-byte Chunk Table mode (ADR 0002): reject guard/poison/OOB and
+        // any multi-byte span that would overrun a 2 GiB chunk boundary or cross into poison.
+        if (gva < LOW_GUARD_BYTES || gva >= GUEST_SPACE_BYTES) {
+            return 0ul;
+        }
+        if (gva >= POISON_START && gva < POISON_END) {
+            return 0ul;
+        }
+        if (gva < POISON_START && gva + bytes > POISON_START) {
+            return 0ul;
+        }
+        uint64_t off = gva & SPARSE_CHUNK_MASK;
+        if (off + bytes > SPARSE_CHUNK_SIZE) {
+            return 0ul;
+        }
+        uint64_t base = PtBuf(pc.pt_bda).e[uint(gva >> 31)];
+        if (base == 0ul) {
+            return 0ul;
+        }
+        return base + off;
+    }
+    uint64_t page = gva >> 16;
+    if (page >= uint64_t(TABLE_PAGES)) {
+        return 0ul;
+    }
+    uint64_t entry = PtBuf(pc.pt_bda).e[uint(page)];
+    // Strip low tag bits [1:0] and high CONTIG_RUN bits [63:58] (VkPageTable::ENTRY_ADDR_MASK).
+    uint64_t base = entry & 0x0000FFFFFFFFFFFCul;
+    if (base == 0ul || base == pc.null_bda || base == pc.sink_bda) {
+        return 0ul;
+    }
+    return base + (gva & 0xFFFFul);
+}
+
+bool is_finite3(vec3 v) {
+    return !any(isnan(v)) && !any(isinf(v));
+}
+
+bool aabb_valid(vec3 lo, vec3 hi) {
+    return is_finite3(lo) && is_finite3(hi) && all(lessThanEqual(lo, hi));
+}
+
+void transform_3x4_aabb(uint64_t ip, vec3 bmin, vec3 bmax, out vec3 omin, out vec3 omax) {
+    F32Buf m = F32Buf(ip);
+    vec3 lo = vec3(m.f[3], m.f[7], m.f[11]);
+    vec3 hi = lo;
+    vec3 c0 = vec3(m.f[0], m.f[4], m.f[8]);
+    vec3 a0 = c0 * bmin.x; vec3 b0 = c0 * bmax.x;
+    lo += min(a0, b0); hi += max(a0, b0);
+    vec3 c1 = vec3(m.f[1], m.f[5], m.f[9]);
+    vec3 a1 = c1 * bmin.y; vec3 b1 = c1 * bmax.y;
+    lo += min(a1, b1); hi += max(a1, b1);
+    vec3 c2 = vec3(m.f[2], m.f[6], m.f[10]);
+    vec3 a2 = c2 * bmin.z; vec3 b2 = c2 * bmax.z;
+    lo += min(a2, b2); hi += max(a2, b2);
+    omin = lo;
+    omax = hi;
+}
+
+uint count_int_children(uint64_t box_p) {
+    U32Buf ub = U32Buf(box_p);
+    uint n = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        uint c = ub.w[k];
+        if (c != BVH_INVALID_NODE && (c & 7u) == 5u) {
+            n++;
+        }
+    }
+    return n;
+}
+
+uint find_job_by_box(uint tid) {
+    BoxJobBuf jb = BoxJobBuf(pc.jobs_bda);
+    uint lo = 0u;
+    uint hi = pc.job_count;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (jb.j[mid].box_base <= tid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.total_boxes || pc.job_count == 0u) {
+        return;
+    }
+
+    uint ji = find_job_by_box(tid);
+    BoxJob job = BoxJobBuf(pc.jobs_bda).j[ji];
+    uint ni = tid - job.box_base;
+    if (ni >= job.nbox) {
+        return;
+    }
+
+    uint64_t box_p = pt_translate_bytes(job.as_gva + uint64_t(job.int_off) + uint64_t(ni) * 128ul, 128ul);
+    if (box_p == 0ul) {
+        return;
+    }
+    // Only bottom-level Box32 nodes (0 interior Box32 children) initiate upward traversal.
+    if (count_int_children(box_p) != 0u) {
+        return;
+    }
+
+    const float INF = uintBitsToFloat(0x7F800000u);
+    CohF32Buf aabbs = CohF32Buf(pc.aabbs_bda);
+    CohU32Buf counters = CohU32Buf(pc.counters_bda);
+
+    for (uint step = 0u; step < 64u; step++) {
+        box_p = pt_translate_bytes(job.as_gva + uint64_t(job.int_off) + uint64_t(ni) * 128ul, 128ul);
+        if (box_p == 0ul) {
+            break;
+        }
+        U32Buf box_u = U32Buf(box_p);
+        F32Buf box_f = F32Buf(box_p);
+
+        vec3 my_min = vec3(INF);
+        vec3 my_max = vec3(-INF);
+
+        for (uint k = 0u; k < 4u; k++) {
+            uint c = box_u.w[k];
+            vec3 cmin = vec3(INF);
+            vec3 cmax = vec3(-INF);
+
+            if (c != BVH_INVALID_NODE) {
+                uint ct = c & 7u;
+                uint64_t coff = uint64_t(c >> 3) << 6;
+                if (ct == 5u) {
+                    if (coff >= uint64_t(job.int_off)) {
+                        uint child_ni = uint((coff - uint64_t(job.int_off)) >> 7);
+                        if (child_ni < job.nbox) {
+                            uint ab = (job.box_base + child_ni) * 6u;
+                            cmin = vec3(aabbs.f[ab], aabbs.f[ab + 1u], aabbs.f[ab + 2u]);
+                            cmax = vec3(aabbs.f[ab + 3u], aabbs.f[ab + 4u], aabbs.f[ab + 5u]);
+                        }
+                    }
+                } else if (pc.is_tlas == 0u && ct < 4u) {
+                    uint64_t lp = pt_translate_bytes(job.as_gva + coff, 64ul);
+                    if (lp != 0ul) {
+                        F32Buf lf = F32Buf(lp);
+                        uint meta30 = U32Buf(lp).w[12];
+                        bool has_tri1 = (meta30 & 0x80u) != 0u;
+                        vec3 v0 = vec3(lf.f[0], lf.f[1], lf.f[2]);
+                        vec3 v1 = vec3(lf.f[3], lf.f[4], lf.f[5]);
+                        vec3 v2 = vec3(lf.f[6], lf.f[7], lf.f[8]);
+                        bool tri0_ok = is_finite3(v0) && is_finite3(v1) && is_finite3(v2)
+                            && (v0 != v1) && (v1 != v2) && (v2 != v0);
+                        if (tri0_ok) {
+                            cmin = min(cmin, min(v0, min(v1, v2)));
+                            cmax = max(cmax, max(v0, max(v1, v2)));
+                        }
+                        if (has_tri1) {
+                            vec3 v3 = vec3(lf.f[9], lf.f[10], lf.f[11]);
+                            bool tri1_ok = is_finite3(v1) && is_finite3(v3) && is_finite3(v2)
+                                && (v1 != v3) && (v3 != v2) && (v2 != v1);
+                            if (tri1_ok) {
+                                cmin = min(cmin, min(v1, min(v3, v2)));
+                                cmax = max(cmax, max(v1, max(v3, v2)));
+                            }
+                        }
+                    }
+                } else if (pc.is_tlas != 0u && ct == 6u) {
+                    // Default to CPU-written child AABB (preserves static rehydrated BLASes).
+                    uint bo = 4u + k * 6u;
+                    cmin = vec3(box_f.f[bo], box_f.f[bo + 1u], box_f.f[bo + 2u]);
+                    cmax = vec3(box_f.f[bo + 3u], box_f.f[bo + 4u], box_f.f[bo + 5u]);
+                    uint64_t ip = pt_translate_bytes(job.as_gva + coff, 64ul);
+                    if (ip != 0ul) {
+                        uint blas_hi = U32Buf(ip).w[15];
+                        uint64_t blas_gva = uint64_t(blas_hi) << 8;
+                        if (blas_gva != 0ul) {
+                            uint64_t bp = pt_translate_bytes(blas_gva, 40ul);
+                            if (bp != 0ul && U32Buf(bp).w[0] == BUILT_AS_MAGIC) {
+                                F32Buf bf = F32Buf(bp);
+                                vec3 bmin = vec3(bf.f[4], bf.f[5], bf.f[6]);
+                                vec3 bmax = vec3(bf.f[7], bf.f[8], bf.f[9]);
+                                if (aabb_valid(bmin, bmax)) {
+                                    vec3 tmin, tmax;
+                                    transform_3x4_aabb(ip, bmin, bmax, tmin, tmax);
+                                    if (aabb_valid(tmin, tmax)) {
+                                        cmin = tmin;
+                                        cmax = tmax;
+                                    } else {
+                                        cmin = vec3(INF);
+                                        cmax = vec3(-INF);
+                                    }
+                                } else {
+                                    cmin = vec3(INF);
+                                    cmax = vec3(-INF);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            uint bo = 4u + k * 6u;
+            if (aabb_valid(cmin, cmax)) {
+                box_f.f[bo]      = cmin.x; box_f.f[bo + 1u] = cmin.y; box_f.f[bo + 2u] = cmin.z;
+                box_f.f[bo + 3u] = cmax.x; box_f.f[bo + 4u] = cmax.y; box_f.f[bo + 5u] = cmax.z;
+                my_min = min(my_min, cmin);
+                my_max = max(my_max, cmax);
+            } else {
+                box_f.f[bo]      = INF;  box_f.f[bo + 1u] = INF;  box_f.f[bo + 2u] = INF;
+                box_f.f[bo + 3u] = -INF; box_f.f[bo + 4u] = -INF; box_f.f[bo + 5u] = -INF;
+            }
+        }
+        // Zero trailing 16 bytes of Box32 (+112..+128), matching write_box32_aabbs.
+        box_u.w[28] = 0u; box_u.w[29] = 0u; box_u.w[30] = 0u; box_u.w[31] = 0u;
+
+        uint my_ab = (job.box_base + ni) * 6u;
+        aabbs.f[my_ab]      = my_min.x; aabbs.f[my_ab + 1u] = my_min.y; aabbs.f[my_ab + 2u] = my_min.z;
+        aabbs.f[my_ab + 3u] = my_max.x; aabbs.f[my_ab + 4u] = my_max.y; aabbs.f[my_ab + 5u] = my_max.z;
+
+        uint my_ptr = (uint((uint64_t(job.int_off) + uint64_t(ni) * 128ul) >> 6) << 3) | 5u;
+        uint v17 = (job.leaf_off >> 6) - (job.parents_off >> 2);
+        uint poff = ((my_ptr >> 3) - v17) << 2;
+        uint parent_ptr = BVH_INVALID_NODE;
+        if (poff >= 0x40u && poff + 4u <= job.leaf_off) {
+            uint64_t pp = pt_translate_bytes(job.as_gva + uint64_t(poff), 4ul);
+            if (pp != 0ul) {
+                parent_ptr = U32Buf(pp).w[0];
+            }
+        }
+
+        if (parent_ptr == BVH_INVALID_NODE || (parent_ptr & 7u) != 5u) {
+            uint64_t hp = pt_translate_bytes(job.as_gva, 40ul);
+            if (hp != 0ul) {
+                F32Buf hf = F32Buf(hp);
+                if (aabb_valid(my_min, my_max)) {
+                    hf.f[4] = my_min.x; hf.f[5] = my_min.y; hf.f[6] = my_min.z;
+                    hf.f[7] = my_max.x; hf.f[8] = my_max.y; hf.f[9] = my_max.z;
+                } else {
+                    hf.f[4] = INF;  hf.f[5] = INF;  hf.f[6] = INF;
+                    hf.f[7] = -INF; hf.f[8] = -INF; hf.f[9] = -INF;
+                }
+            }
+            break;
+        }
+
+        uint64_t parent_off = uint64_t(parent_ptr >> 3) << 6;
+        if (parent_off < uint64_t(job.int_off)) {
+            break;
+        }
+        uint parent_ni = uint((parent_off - uint64_t(job.int_off)) >> 7);
+        if (parent_ni >= job.nbox) {
+            break;
+        }
+        uint64_t parent_p = pt_translate_bytes(job.as_gva + parent_off, 128ul);
+        if (parent_p == 0ul) {
+            break;
+        }
+        uint parent_num_int = count_int_children(parent_p);
+
+        // Release our box_aabbs[ni] write before signalling parent arrival.
+        memoryBarrierBuffer();
+        uint arrived = atomicAdd(counters.w[job.box_base + parent_ni], 1u) + 1u;
+        if (arrived < parent_num_int) {
+            break;
+        }
+        // Acquire all sibling box_aabbs writes before reading them at parent_ni.
+        memoryBarrierBuffer();
+        ni = parent_ni;
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "hamlet-ir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hamlet-rdna = { path = "../hamlet-rdna" }
+thiserror.workspace = true

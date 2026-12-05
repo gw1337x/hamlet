@@ -1,0 +1,9 @@
+[package]
+name = "hamlet-spv"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hamlet-ir = { path = "../hamlet-ir" }
+hamlet-rdna = { path = "../hamlet-rdna" }
+thiserror.workspace = true

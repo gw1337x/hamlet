@@ -1,0 +1,3 @@
+# Preserve exact source line endings in hamlet-spv so its raw-byte compiler pack hash
+# never changes across branch switches on Windows.
+crates/hamlet-spv/** -text

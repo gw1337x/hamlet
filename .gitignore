@@ -1,0 +1,17 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime data, shader caches, dumps, logs, captures, local issue scratch
+/runtime-data/
+/captures/
+/.scratch/
+*.pack
+*.bin
+*.raw
+*.bmp
+*.log
+*.dll
+*.exe
+*.dmp

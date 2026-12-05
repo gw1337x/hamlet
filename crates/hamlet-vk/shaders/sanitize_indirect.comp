@@ -1,0 +1,100 @@
+#version 460
+// Hamlet: copies ExecuteIndirect argument records into a scratch ring, zeroing any record
+// whose counts are outside what the API allows (GPU-written or stale arguments must never
+// launch billions of groups).
+//
+// Mode 0 (batched single-record): one invocation per SanitizeJob at
+//   jobs[pc.job_offset + gl_GlobalInvocationID.x] (each job sanitizes 1 record).
+// Mode 1 (multi-record single job): one invocation per record `0..pc.job_count` of
+//   jobs[pc.job_offset] (advancing src by stride_words * 4 and dst by n * 4).
+//
+// kind 0: dispatch  {x, y, z}             zeroed if any dim > lim[dim] or x*y*z > total
+// kind 1: mesh      {x, y, z}             zeroed if any dim > lim[dim] or x*y*z > total
+// kind 2: draw      {vtx, inst, fv, fi}         zeroed if vtx > lim0, inst > lim1 or vtx*inst > lim2
+// kind 3: indexed   {idx, inst, fi, vo, finst}  zeroed if idx > lim0, inst > lim1, idx*inst > lim2 or fi + idx > total
+//
+// Build: glslc --target-env=vulkan1.4 -O -o sanitize_indirect.spv sanitize_indirect.comp
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+struct SanitizeJob {
+    uint64_t src_bda;
+    uint64_t dst_bda;
+    uint count;
+    uint stride_words;
+    uint kind;
+    uint lim0;
+    uint lim1;
+    uint lim2;
+    uint total;
+    uint tag;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer JobBuf {
+    SanitizeJob jobs[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant, std430) uniform Pc {
+    uint64_t jobs_bda;
+    uint64_t stats_bda;
+    uint job_offset;
+    uint job_count;
+    uint mode;
+    uint _pad;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.job_count) {
+        return;
+    }
+    JobBuf jb = JobBuf(pc.jobs_bda);
+    uint job_idx = pc.mode == 0u ? (pc.job_offset + gid) : pc.job_offset;
+    uint rec_idx = pc.mode == 0u ? 0u : gid;
+    SanitizeJob job = jb.jobs[job_idx];
+
+    uint n = job.kind == 2u ? 4u : (job.kind == 3u ? 5u : 3u);
+    Words s = Words(job.src_bda + uint64_t(rec_idx) * uint64_t(job.stride_words) * 4ul);
+    Words d = Words(job.dst_bda + uint64_t(rec_idx) * uint64_t(n) * 4ul);
+    uint v[5];
+    for (uint k = 0u; k < 5u; k++) {
+        v[k] = k < n ? s.w[k] : 0u;
+    }
+    bool bad = false;
+    if (job.kind <= 1u) {
+        bad = v[0] > job.lim0 || v[1] > job.lim1 || v[2] > job.lim2;
+        if (!bad) {
+            bad = uint64_t(v[0]) * uint64_t(v[1]) * uint64_t(v[2]) > uint64_t(job.total);
+        }
+    } else if (job.kind == 2u) {
+        bad = v[0] > job.lim0 || v[1] > job.lim1 || uint64_t(v[0]) * uint64_t(v[1]) > uint64_t(job.lim2);
+    } else {
+        bad = v[0] > job.lim0 || v[1] > job.lim1 || uint64_t(v[0]) * uint64_t(v[1]) > uint64_t(job.lim2) || uint64_t(v[2]) + uint64_t(v[0]) > uint64_t(job.total);
+    }
+    for (uint k = 0u; k < n; k++) {
+        d.w[k] = bad ? 0u : v[k];
+    }
+    if (bad) {
+        // stats: [0] zeroed records, [1] logged, then 8 x {tag, kind, v0, v1, v2, v3}
+        Words st = Words(pc.stats_bda);
+        atomicAdd(st.w[0], 1u);
+        uint slot = atomicAdd(st.w[1], 1u);
+        if (slot < 8u) {
+            uint b = 2u + slot * 6u;
+            st.w[b] = job.tag;
+            st.w[b + 1u] = job.kind;
+            st.w[b + 2u] = v[0];
+            st.w[b + 3u] = v[1];
+            st.w[b + 4u] = v[2];
+            st.w[b + 5u] = v[3];
+        }
+    }
+}

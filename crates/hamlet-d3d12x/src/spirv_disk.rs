@@ -1,0 +1,414 @@
+//! On-disk cache of RDNA 2 -> SPIR-V compiles: `<cache root>\v1\spirv\<compiler id>.pack`.
+//!
+//! The file starts with a 64-byte header (magic `HMLTCACH`, format 1, kind 1, the
+//! [`COMPILER_ID`] of this build) followed by append-only records:
+//!
+//! `body_len u32 | crc32(body) u32 | body`, body = `kind u32 | ok u32 | key [u64; 4] |`
+//! then for `ok = 1` `module count u32` and per module `word count u32, words`, for `ok = 0`
+//! the error text (known failures are not retried).
+//!
+//! Keys: graphics `(vs hash, ps hash, vs code VA, ps code VA)`, compute `(cs hash,
+//! RSRC1 << 32 | RSRC2, thread counts, code VA)`; the code VA is 0 unless the code uses
+//! `s_getpc_b64` (the same keys as the in-memory caches in `gpu.rs`). On load the file is
+//! scanned up to the first short or CRC-failing record and truncated there (a torn tail from a
+//! killed process). A header from another compiler build starts a new file. The directory is
+//! [`hamlet_vk::compile_pool::cache_dir`]; `HAMLET_PIPELINE_CACHE=0` turns it off.
+
+use std::collections::HashMap;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Hash of the compiler sources (see `build.rs`).
+pub const COMPILER_ID: &str = env!("HAMLET_COMPILER_ID");
+
+const MAGIC: &[u8; 8] = b"HMLTCACH";
+const FORMAT: u32 = 1;
+const KIND_SPIRV: u32 = 1;
+const HEADER: usize = 64;
+
+pub const KIND_GRAPHICS: u32 = 1;
+pub const KIND_COMPUTE: u32 = 2;
+/// NGG programs (`MeshEXT` + optional PS).
+pub const KIND_MESH: u32 = 3;
+
+pub type Key = (u32, [u64; 4]);
+pub type Entry = Result<Vec<Vec<u32>>, String>;
+
+/// [`COMPILER_ID`] mixed with an explicit `variant` from [`hamlet_spv::codegen_variant_for_sparse_va`].
+pub fn compiler_id_for_variant(variant: u64) -> u64 {
+    let base = u64::from_str_radix(COMPILER_ID, 16).unwrap_or(0);
+    base ^ variant.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// [`COMPILER_ID`] mixed with [`hamlet_spv::codegen_variant`] (`HAMLET_LEGACY_CFG`,
+/// `HAMLET_LEGACY_BDA`, `HAMLET_HW_RT`, `HAMLET_SPV_FAST`, `HAMLET_SPV_DIAG`,
+/// `HAMLET_SPARSE_VA`): each lowering gets its own pack file.
+pub fn current_compiler_id() -> u64 {
+    compiler_id_for_variant(hamlet_spv::codegen_variant())
+}
+
+fn header(id: u64) -> [u8; HEADER] {
+    let mut h = [0u8; HEADER];
+    h[..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&FORMAT.to_le_bytes());
+    h[12..16].copy_from_slice(&KIND_SPIRV.to_le_bytes());
+    h[16..24].copy_from_slice(&id.to_le_bytes());
+    h
+}
+
+/// One record (length + CRC prefix included).
+pub fn encode_record(key: &Key, entry: &Entry) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&key.0.to_le_bytes());
+    body.extend_from_slice(&(entry.is_ok() as u32).to_le_bytes());
+    for k in key.1 {
+        body.extend_from_slice(&k.to_le_bytes());
+    }
+    match entry {
+        Ok(mods) => {
+            body.extend_from_slice(&(mods.len() as u32).to_le_bytes());
+            for m in mods {
+                body.extend_from_slice(&(m.len() as u32).to_le_bytes());
+                for w in m {
+                    body.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        Err(e) => body.extend_from_slice(e.as_bytes()),
+    }
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hamlet_vk::compile_pool::crc32(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn decode_body(b: &[u8]) -> Option<(Key, Entry)> {
+    let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    let kind = u32_at(0)?;
+    let ok = u32_at(4)?;
+    let mut key = [0u64; 4];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u64::from_le_bytes(b.get(8 + 8 * i..16 + 8 * i)?.try_into().ok()?);
+    }
+    let mut o = 40;
+    let entry = if ok == 1 {
+        let n = u32_at(o)? as usize;
+        o += 4;
+        let mut mods = Vec::with_capacity(n.min(4));
+        for _ in 0..n {
+            let w = u32_at(o)? as usize;
+            o += 4;
+            let bytes = b.get(o..o.checked_add(w.checked_mul(4)?)?)?;
+            mods.push(bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
+            o += w * 4;
+        }
+        Ok(mods)
+    } else {
+        Err(String::from_utf8_lossy(&b[o..]).into_owned())
+    };
+    Some(((kind, key), entry))
+}
+
+/// Records of a pack file and the length of its valid prefix (`None` = header mismatch).
+pub fn scan(file: &[u8], id: u64) -> Option<(HashMap<Key, Entry>, usize)> {
+    if file.len() < HEADER || file[..HEADER] != header(id) {
+        return None;
+    }
+    let mut map = HashMap::new();
+    let mut o = HEADER;
+    while o + 8 <= file.len() {
+        let len = u32::from_le_bytes(file[o..o + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(file[o + 4..o + 8].try_into().unwrap());
+        let Some(body) = file.get(o + 8..o + 8 + len) else { break };
+        if hamlet_vk::compile_pool::crc32(body) != crc {
+            break;
+        }
+        let Some((k, e)) = decode_body(body) else { break };
+        map.insert(k, e);
+        o += 8 + len;
+    }
+    Some((map, o))
+}
+
+/// Walk the records of the pack at `path` without loading their bodies: `(key, ok, record
+/// offset, body length)` per record and the length of the well-formed prefix. The header's
+/// compiler id is not checked (`None` only when the file is not a pack), so the keys of a pack
+/// written by another compiler build can be listed (`hamlet-cli warm --seed`).
+pub fn scan_keys(path: &Path) -> Option<(Vec<(Key, bool, u64, u32)>, u64)> {
+    use std::io::Read;
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let total = f.get_ref().metadata().ok()?.len();
+    let mut head = [0u8; HEADER];
+    f.read_exact(&mut head).ok()?;
+    if &head[..8] != MAGIC || head[8..12] != FORMAT.to_le_bytes() || head[12..16] != KIND_SPIRV.to_le_bytes() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut o = HEADER as u64;
+    loop {
+        // length, CRC, then kind, ok and the four key words of the body.
+        let mut pre = [0u8; 48];
+        if o + 48 > total || f.read_exact(&mut pre).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(pre[0..4].try_into().unwrap());
+        if len < 40 || o + 8 + len as u64 > total {
+            break;
+        }
+        let u = |at: usize| u32::from_le_bytes(pre[at..at + 4].try_into().unwrap());
+        let mut key = [0u64; 4];
+        for (i, k) in key.iter_mut().enumerate() {
+            *k = u64::from_le_bytes(pre[16 + 8 * i..24 + 8 * i].try_into().unwrap());
+        }
+        out.push(((u(8), key), u(12) == 1, o, len));
+        if f.seek_relative(len as i64 - 40).is_err() {
+            break;
+        }
+        o += 8 + len as u64;
+    }
+    Some((out, o))
+}
+
+/// The pack of this compiler build. Only the keys are held in memory; a record's body is read
+/// (and its CRC checked) when it is looked up. Before m6 p3g every module of the pack stayed
+/// in memory for the whole run (2.6 GiB for a warm pack).
+pub struct SpirvDisk {
+    path: PathBuf,
+    /// Key -> `(record offset, body length)`.
+    index: HashMap<Key, (u64, u32)>,
+    file: Option<std::fs::File>,
+    /// Append position (end of the last well-formed record).
+    end: u64,
+    pub hits: AtomicU64,
+    pub stores: AtomicU64,
+}
+
+impl SpirvDisk {
+    /// Open (or create) the pack in `dir` for the active [`current_compiler_id`].
+    pub fn open(dir: &Path) -> Option<Self> {
+        Self::open_with_id(dir, current_compiler_id())
+    }
+
+    /// Open (or create) the pack in `dir` for an explicit compiler/variant `id`.
+    pub fn open_with_id(dir: &Path, id: u64) -> Option<Self> {
+        let path = dir.join(format!("{id:016x}.pack"));
+        std::fs::create_dir_all(dir).ok()?;
+        let t = std::time::Instant::now();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        // A header from another compiler build (or no file) starts the pack over.
+        let header_ok = std::fs::File::open(&path)
+            .ok()
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut h = [0u8; HEADER];
+                f.read_exact(&mut h).ok().map(|_| h == header(id))
+            })
+            .unwrap_or(false);
+        let (records, valid) = if header_ok { scan_keys(&path).unwrap_or((Vec::new(), 0)) } else { (Vec::new(), 0) };
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).ok()?;
+        let end = if valid == 0 {
+            f.set_len(0).ok()?;
+            f.write_all(&header(id)).ok()?;
+            HEADER as u64
+        } else {
+            if valid < size {
+                eprintln!("[hamlet-d3d12x] SPIR-V cache: torn tail truncated ({size} -> {valid} bytes)");
+                f.set_len(valid).ok()?;
+            }
+            valid
+        };
+        f.seek(SeekFrom::End(0)).ok()?;
+        let index: HashMap<Key, (u64, u32)> = records.into_iter().map(|(k, _, o, l)| (k, (o, l))).collect();
+        eprintln!(
+            "[hamlet-d3d12x] SPIR-V cache {}: {} entries, {} KiB, indexed in {:.1} ms",
+            path.display(),
+            index.len(),
+            end >> 10,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        Some(Self { path, index, file: Some(f), end, hits: AtomicU64::new(0), stores: AtomicU64::new(0) })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn contains(&self, key: &Key) -> bool {
+        self.index.contains_key(key)
+    }
+
+    /// Read and decode the record of `key` (`None`: not stored, unreadable, or its CRC fails).
+    pub fn get(&mut self, key: &Key) -> Option<Entry> {
+        use std::io::Read;
+        let &(off, len) = self.index.get(key)?;
+        let f = self.file.as_mut()?;
+        let mut rec = vec![0u8; 8 + len as usize];
+        let read = f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut rec));
+        // Appends go to the end whatever happened to the read.
+        let _ = f.seek(SeekFrom::End(0));
+        read.ok()?;
+        let crc = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+        if u32::from_le_bytes(rec[0..4].try_into().unwrap()) != len || hamlet_vk::compile_pool::crc32(&rec[8..]) != crc {
+            return None;
+        }
+        let (k, e) = decode_body(&rec[8..])?;
+        if k != *key {
+            return None;
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(e)
+    }
+
+    /// Append `entry` (no-op if `key` is already stored).
+    pub fn put(&mut self, key: Key, entry: &Entry) {
+        if self.index.contains_key(&key) {
+            return;
+        }
+        let rec = encode_record(&key, entry);
+        let Some(f) = self.file.as_mut() else { return };
+        if f.seek(SeekFrom::End(0)).and_then(|_| f.write_all(&rec)).is_err() {
+            eprintln!("[hamlet-d3d12x] SPIR-V cache {} not writable; stops recording", self.path.display());
+            self.file = None;
+            return;
+        }
+        self.stores.fetch_add(1, Ordering::Relaxed);
+        self.index.insert(key, (self.end, rec.len() as u32 - 8));
+        self.end += rec.len() as u64;
+    }
+}
+
+/// Process-wide packs keyed by explicit compiler/variant `id` (`None` = disk caches off).
+/// Keying by explicit `id` ensures a concurrent runtime mode switch cannot read or write
+/// across `.pack` files while a shader compile is in flight.
+fn with_global_pack_for_id<R>(id: u64, f: impl FnOnce(&mut SpirvDisk) -> R) -> Option<R> {
+    static PACKS: OnceLock<Mutex<HashMap<u64, Option<SpirvDisk>>>> = OnceLock::new();
+    if cfg!(test) {
+        return None; // unit tests always compile
+    }
+    let dir = hamlet_vk::compile_pool::cache_dir()?;
+    let mut map = PACKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner());
+    let slot = map.entry(id).or_insert_with(|| SpirvDisk::open_with_id(&dir.join("spirv"), id));
+    slot.as_mut().map(f)
+}
+
+/// Look `key` up in the global pack matching explicit `id`.
+pub fn lookup_for_compiler_id(id: u64, key: &Key) -> Option<Entry> {
+    with_global_pack_for_id(id, |d| d.get(key)).flatten()
+}
+
+/// Whether the global pack matching explicit `id` is open and readable.
+pub fn is_readable_for_compiler_id(id: u64) -> bool {
+    with_global_pack_for_id(id, |d| d.file.is_some()).unwrap_or(false)
+}
+
+/// Whether the global pack matching explicit `id` holds `key` (no read).
+pub fn contains_for_compiler_id(id: u64, key: &Key) -> bool {
+    with_global_pack_for_id(id, |d| d.contains(key)).unwrap_or(false)
+}
+
+/// Store `entry` in the global pack matching explicit `id`.
+pub fn store_for_compiler_id(id: u64, key: Key, entry: &Entry) {
+    let _ = with_global_pack_for_id(id, |d| d.put(key, entry));
+}
+
+/// Look `key` up in the global pack matching the active [`hamlet_spv::codegen_variant`].
+pub fn lookup(key: &Key) -> Option<Entry> {
+    lookup_for_compiler_id(current_compiler_id(), key)
+}
+
+/// Whether the global pack matching the active [`hamlet_spv::codegen_variant`] is open and readable.
+pub fn is_readable() -> bool {
+    is_readable_for_compiler_id(current_compiler_id())
+}
+
+/// Whether the global pack matching the active [`hamlet_spv::codegen_variant`] holds `key` (no read).
+pub fn contains(key: &Key) -> bool {
+    contains_for_compiler_id(current_compiler_id(), key)
+}
+
+/// Store `entry` in the global pack matching the active [`hamlet_spv::codegen_variant`].
+pub fn store(key: Key, entry: &Entry) {
+    store_for_compiler_id(current_compiler_id(), key, entry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_round_trip_and_a_torn_tail_is_dropped() {
+        let id = 0x1234;
+        let a: Key = (KIND_GRAPHICS, [1, 2, 0, 0]);
+        let b: Key = (KIND_COMPUTE, [3, 4, 5, 6]);
+        let ea: Entry = Ok(vec![vec![0x0723_0203, 7, 8], vec![9]]);
+        let eb: Entry = Err("CS: unimplemented".into());
+        let mut file = header(id).to_vec();
+        file.extend(encode_record(&a, &ea));
+        let good = file.len();
+        file.extend(encode_record(&b, &eb));
+        let full = file.len();
+        let (m, valid) = scan(&file, id).unwrap();
+        assert_eq!(valid, full);
+        assert_eq!(m.get(&a), Some(&ea));
+        assert_eq!(m.get(&b), Some(&eb));
+        // Torn second record.
+        let (m, valid) = scan(&file[..full - 3], id).unwrap();
+        assert_eq!((m.len(), valid), (1, good));
+        // Flipped byte in the second record: CRC stops the scan there.
+        let mut bad = file.clone();
+        bad[good + 12] ^= 0x40;
+        assert_eq!(scan(&bad, id).unwrap().1, good);
+        // Another compiler build.
+        assert!(scan(&file, id + 1).is_none());
+    }
+
+    #[test]
+    fn pack_file_persists_across_opens() {
+        let dir = std::env::temp_dir().join(format!("hamlet-spirv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let k: Key = (KIND_COMPUTE, [9, 9, 9, 0]);
+        let k2: Key = (KIND_MESH, [1, 2, 3, 4]);
+        let big: Entry = Ok(vec![(0..5000u32).collect(), vec![7]]);
+        {
+            let mut d = SpirvDisk::open(&dir).unwrap();
+            assert!(d.get(&k).is_none());
+            d.put(k, &Ok(vec![vec![1, 2, 3]]));
+            // A record is readable right after it was appended, and appends still land at the end.
+            assert_eq!(d.get(&k), Some(Ok(vec![vec![1, 2, 3]])));
+            d.put(k2, &big);
+            d.put(k2, &Err("ignored: already stored".into()));
+            assert_eq!(d.get(&k2), Some(big.clone()));
+            assert_eq!(d.len(), 2);
+        }
+        let mut d = SpirvDisk::open(&dir).unwrap();
+        assert_eq!((d.len(), d.contains(&k), d.contains(&k2)), (2, true, true));
+        assert_eq!(d.get(&k), Some(Ok(vec![vec![1, 2, 3]])));
+        assert_eq!(d.get(&k2), Some(big));
+        // The key walk lists both records without their bodies.
+        let (keys, valid) = scan_keys(d.path()).unwrap();
+        assert_eq!(keys.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), vec![(k, true), (k2, true)]);
+        assert_eq!(valid, std::fs::metadata(d.path()).unwrap().len());
+        // A torn tail is cut off on the next open; a flipped byte fails that record only.
+        let path = d.path().to_path_buf();
+        drop(d);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[HEADER + 8 + 44] ^= 0x10;
+        bytes.truncate(bytes.len() - 5);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut d = SpirvDisk::open(&dir).unwrap();
+        assert_eq!((d.len(), d.contains(&k2)), (1, false));
+        assert_eq!(d.get(&k), None, "CRC failure reads as a miss");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

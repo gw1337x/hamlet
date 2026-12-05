@@ -1,0 +1,10 @@
+[package]
+name = "hamlet-mem"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+hamlet-vk = { path = "../hamlet-vk" }
+windows-sys.workspace = true

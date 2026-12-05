@@ -1,0 +1,8 @@
+[package]
+name = "hamlet-vk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
