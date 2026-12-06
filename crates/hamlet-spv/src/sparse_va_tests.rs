@@ -310,19 +310,19 @@ fn sparse_va_flag_override_and_codegen_variant_isolation() {
             "HAMLET_SPARSE_VA must default to true (1) when unset"
         );
     }
-    assert!(parse_sparse_va_env(None));
-    assert!(parse_sparse_va_env(Some("")));
-    assert!(parse_sparse_va_env(Some("1")));
-    assert!(parse_sparse_va_env(Some("true")));
-    assert!(parse_sparse_va_env(Some("ON")));
-    assert!(!parse_sparse_va_env(Some("0")));
-    assert!(!parse_sparse_va_env(Some(" 0 ")));
-    assert!(!parse_sparse_va_env(Some("false")));
-    assert!(!parse_sparse_va_env(Some("FALSE")));
-    assert!(!parse_sparse_va_env(Some("off")));
-    assert!(!parse_sparse_va_env(Some("OFF")));
-    assert!(!parse_sparse_va_env(Some("no")));
-    assert!(!parse_sparse_va_env(Some("NO")));
+    assert!(parse_default_on_env(None));
+    assert!(parse_default_on_env(Some("")));
+    assert!(parse_default_on_env(Some("1")));
+    assert!(parse_default_on_env(Some("true")));
+    assert!(parse_default_on_env(Some("ON")));
+    assert!(!parse_default_on_env(Some("0")));
+    assert!(!parse_default_on_env(Some(" 0 ")));
+    assert!(!parse_default_on_env(Some("false")));
+    assert!(!parse_default_on_env(Some("FALSE")));
+    assert!(!parse_default_on_env(Some("off")));
+    assert!(!parse_default_on_env(Some("OFF")));
+    assert!(!parse_default_on_env(Some("no")));
+    assert!(!parse_default_on_env(Some("NO")));
 
     let v_legacy = {
         let _g = SparseVaGuard::set(false);
@@ -346,13 +346,13 @@ fn sparse_va_flag_override_and_codegen_variant_isolation() {
     );
     assert_eq!(
         v_legacy >> 8,
-        6,
-        "CODEGEN_EPOCH must be bumped from 5 to 6"
+        7,
+        "CODEGEN_EPOCH is 7 (M7-V3)"
     );
     assert_eq!(
         v_sparse >> 8,
-        6,
-        "CODEGEN_EPOCH must be 6 in sparse mode too"
+        7,
+        "CODEGEN_EPOCH must be 7 in sparse mode too"
     );
 }
 

@@ -39,11 +39,11 @@ _Avoid_: L1 page table, sparse directory
 ### Shader Compilation
 
 **Direct Mesh Export**:
-Writing guest mesh vertex and parameter exports straight into Vulkan `MeshEXT` outputs whenever `GS_ALLOC_REQ` precedes exports, avoiding Workgroup LDS export staging arrays.
+Writing guest mesh vertex, parameter and primitive exports straight into Vulkan `MeshEXT` outputs when the shader's `GS_ALLOC_REQ` completes in an earlier barrier phase than all of its exports (counting an alloc sent right after a barrier from a pure scalar prefix as completing before that barrier), instead of staging them in Workgroup LDS arrays.
 _Avoid_: Zero-LDS epilogue, fast export
 
 **Wave32 Narrowing**:
-Static lane-safety verification that lowers a guest Wave64 mesh or compute shader to native RDNA 3 Wave32 when no cross-half-wave lane operation depends on lanes 32–63.
+Static lane-safety verification that lowers a guest Wave64 compute shader onto 32-lane host subgroups, one guest half-wave per subgroup, when no lane operation crosses the half-wave boundary. Mesh shaders are verified but never narrowed (deferred to M7-V4).
 _Avoid_: Force Wave32, wave shrink
 
 

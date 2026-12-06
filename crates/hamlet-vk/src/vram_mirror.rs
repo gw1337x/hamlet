@@ -723,7 +723,8 @@ struct ReadbackStaging {
     /// Pool of available 64 KiB async staging slot indices in `0..READBACK_ASYNC_SLOTS`.
     async_free_slots: Mutex<Vec<u64>>,
     sync_exec: Mutex<ReadbackSyncExec>,
-    /// Lock order: `sync_exec` -> `baselines` -> `queue` / `inner`. Never held across a fence wait.
+    /// Lock order: `sync_exec` -> `baselines` -> `queue` / `inner`. Never held across a fence wait
+    /// (except by `destroy`, which waits for the queue to go idle under it).
     baselines: Mutex<BaselineRing>,
     /// Threads waiting on a baseline batch fence outside `baselines` (`destroy` waits for zero
     /// before destroying the fences).
@@ -4433,11 +4434,33 @@ impl VramMirrorPool {
         let Some(res) = inner.pages.get(&PhysicalPageKey(canon_hp)) else {
             return false;
         };
-        if res.owner == PageOwnerState::VramGpuDirty {
-            self.gpu_dirty_host_sync_skips.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
         let src = (canon_hp << GUEST_PAGE_SHIFT) as *const u8;
+        if res.owner == PageOwnerState::VramGpuDirty {
+            // Only the GPU-written slices are stale in **Host Shadow**: upload the CPU-owned
+            // slices so title writes there (an RW hot page is never fault-tracked) keep reaching
+            // the GPU while the page awaits readback, exactly like Tier 1 disjoint slices. Slices
+            // under an in-flight baseline are still uploaded: the baseline range is conservative,
+            // and once committed those slices join `gpu_written_4k_mask`, so skipping them here
+            // would strand CPU writes (live skinned vertices) on the GPU until readback.
+            let cpu_mask = !res.gpu_written_4k_mask;
+            if cpu_mask == 0 {
+                self.gpu_dirty_host_sync_skips.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let mut bytes = 0u64;
+            Self::for_each_4k_run(cpu_mask, |start, count| {
+                let off = start * MIRROR_SLICE_4K_BYTES;
+                let len = count * MIRROR_SLICE_4K_BYTES;
+                // SAFETY: as below; `off + len <= GUEST_PAGE_SIZE`.
+                unsafe { res.slot.ptr.write_from(off, src.add(off), len) };
+                bytes += len as u64;
+            });
+            self.tier3_upload_ops.fetch_add(1, Ordering::Relaxed);
+            self.tier3_upload_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.direct_writes.fetch_add(1, Ordering::Relaxed);
+            self.direct_bytes_written.fetch_add(bytes, Ordering::Relaxed);
+            return true;
+        }
         // SAFETY: caller guarantees `canon_hp << 16` is a mapped RW 64 KiB `pool.cpu_view` page.
         unsafe { res.slot.ptr.write_from(0, src, GUEST_PAGE_SIZE as usize) };
         self.tier3_upload_ops.fetch_add(1, Ordering::Relaxed);
@@ -8525,6 +8548,58 @@ mod tests {
         pool.destroy();
         drop(backing_a);
         drop(backing_b);
+        vk.validation.assert_clean().unwrap();
+    }
+
+    /// M7-V2.5b vertex spikes: a hot (`PAGE_READWRITE`, never fault-tracked) pool page that the
+    /// GPU partially wrote stays `VramGpuDirty` until readback. Tier 3 sync must keep uploading its
+    /// CPU-owned 4 KiB slices (per-frame title writes such as bone palettes) without touching the
+    /// GPU-written slices, or the GPU keeps reading stale CPU data.
+    #[test]
+    fn tier3_sync_uploads_cpu_slices_of_gpu_dirty_pool_page() {
+        let vk = VkContext::new(&crate::VkConfig {
+            enable_validation: true,
+            enable_sync_validation: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let pool = VramMirrorPool::new_with_config(&vk, VramMirrorConfig::enabled_with_caps(128 << 20, 128 << 20));
+        if !pool.is_enabled() {
+            pool.destroy();
+            return;
+        }
+        let mut backing = vec![0x33u8; (2 * GUEST_PAGE_SIZE) as usize];
+        let raw = backing.as_ptr() as u64;
+        let va = raw.next_multiple_of(GUEST_PAGE_SIZE);
+        let off = (va - raw) as usize;
+        let key = PhysicalPageKey(va >> GUEST_PAGE_SHIFT);
+        assert_eq!(
+            pool.mirror_full_host_pages(va, &backing[off..off + GUEST_PAGE_SIZE as usize], &|_| vec![795]).len(),
+            1
+        );
+        pool.on_submit(0);
+        assert!(pool.mark_gpu_write_4k_slices(key, 0x0001));
+        assert_eq!(pool.page_owner_state(key), Some(PageOwnerState::VramGpuDirty));
+
+        // Host Shadow: GPU-written slice 0 is stale (must NOT be uploaded); CPU slice 1 is new.
+        backing[off..off + 4096].fill(0x99);
+        backing[off + 4096..off + 8192].fill(0x77);
+        assert!(
+            unsafe { pool.sync_tier3_page(key.0) },
+            "CPU-owned slices of a VramGpuDirty pool page must be uploaded"
+        );
+        let mut slot_ok = false;
+        let res = pool.readback_vram_gpu_dirty_page_with_copy(key, |gpu_bytes, _, gpu_mask| {
+            assert_eq!(gpu_mask, 0x0001);
+            slot_ok = gpu_bytes[..4096].iter().all(|&b| b == 0x33)
+                && gpu_bytes[4096..8192].iter().all(|&b| b == 0x77)
+                && gpu_bytes[8192..].iter().all(|&b| b == 0x33);
+        });
+        assert!(res.is_some());
+        assert!(slot_ok, "slot must hold GPU slice 0 untouched and CPU slice 1 uploaded");
+
+        pool.destroy();
+        drop(backing);
         vk.validation.assert_clean().unwrap();
     }
 

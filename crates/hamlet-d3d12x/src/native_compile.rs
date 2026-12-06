@@ -138,20 +138,45 @@ pub fn ps_mask_export_from_packet(packet: &[u8], mesh: bool) -> bool {
     (w >> 8) & 1 != 0
 }
 
+/// A compiled compute program: its module and the `requiredSubgroupSize` its pipeline must
+/// request ([`hamlet_spv::CompiledShader::subgroup_size`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeSpirv {
+    pub spirv: Vec<u32>,
+    pub subgroup_size: u32,
+}
+
+/// A compiled graphics or NGG program: the vertex or `MeshEXT` module, the pixel module
+/// (empty = no pixel stage) and the `requiredSubgroupSize` of the first stage (0 for vertex).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramSpirv {
+    pub first: Vec<u32>,
+    pub pixel: Vec<u32>,
+    pub subgroup_size: u32,
+}
+
+impl ProgramSpirv {
+    pub fn into_pair(self) -> (Vec<u32>, Vec<u32>) {
+        (self.first, self.pixel)
+    }
+}
+
 /// Compile one native compute shader with its hardware ABI and work-group size.
 /// `code_va` is the guest VA of the first code byte (needed by `s_getpc_b64`).
 pub fn compile_native_compute(cs: &[u8], regs: &ComputeRegs, code_va: Option<u64>) -> Result<Vec<u32>, String> {
-    compile_native_compute_with_sparse(cs, regs, code_va, None)
+    compile_native_compute_spirv(cs, regs, code_va, None).map(|c| c.spirv)
 }
 
-/// [`compile_native_compute`] with an explicit per-job `sparse_va` mode snapshot so concurrent
-/// runtime mode transitions cannot split a compile across modes.
-pub fn compile_native_compute_with_sparse(
+
+/// [`compile_native_compute`] with an explicit per-job `sparse_va` mode snapshot (so concurrent
+/// runtime mode transitions cannot split a compile across modes) and the subgroup size the
+/// pipeline must request.
+pub fn compile_native_compute_spirv(
     cs: &[u8],
     regs: &ComputeRegs,
     code_va: Option<u64>,
     sparse_va: Option<bool>,
-) -> Result<Vec<u32>, String> {
+) -> Result<ComputeSpirv, String> {
     use hamlet_ir::CompileOptions;
     let abi = regs.abi();
     let opts = CompileOptions {
@@ -164,7 +189,9 @@ pub fn compile_native_compute_with_sparse(
         ..Default::default()
     };
     let opts = CompileOptions { probe: probe_for(cs), ..opts }; // @probe
-    hamlet_spv::compile_rdna_to_spirv(&words(cs), &opts).map(|c| c.spirv).map_err(|e| format!("CS: {e}"))
+    hamlet_spv::compile_rdna_to_spirv(&words(cs), &opts)
+        .map(|c| ComputeSpirv { spirv: c.spirv, subgroup_size: c.subgroup_size })
+        .map_err(|e| format!("CS: {e}"))
 }
 
 // @probe-begin
@@ -253,17 +280,19 @@ pub fn compile_native_pair(vs: &[u8], ps: &[u8]) -> Result<(Vec<u32>, Vec<u32>),
 
 /// [`compile_native_pair`] with the guest code VAs of the two stages (`s_getpc_b64`).
 pub fn compile_native_pair_at(vs: &[u8], ps: &[u8], vs_va: Option<u64>, ps_va: Option<u64>) -> Result<(Vec<u32>, Vec<u32>), String> {
-    compile_native_pair_at_with_sparse(vs, ps, vs_va, ps_va, None)
+    compile_native_pair_spirv(vs, ps, vs_va, ps_va, None).map(ProgramSpirv::into_pair)
 }
 
-/// [`compile_native_pair_at`] with an explicit per-job `sparse_va` mode snapshot.
-pub fn compile_native_pair_at_with_sparse(
+
+/// [`compile_native_pair_at`] with an explicit per-job `sparse_va` mode snapshot and the vertex
+/// stage's subgroup size (0).
+pub fn compile_native_pair_spirv(
     vs: &[u8],
     ps: &[u8],
     vs_va: Option<u64>,
     ps_va: Option<u64>,
     sparse_va: Option<bool>,
-) -> Result<(Vec<u32>, Vec<u32>), String> {
+) -> Result<ProgramSpirv, String> {
     use hamlet_ir::{CompileOptions, ShaderAbi, ShaderStage};
     let vs_w = words(vs);
     let ps_w = if ps.is_empty() { Vec::new() } else { words(ps) };
@@ -294,7 +323,7 @@ pub fn compile_native_pair_at_with_sparse(
     } else {
         hamlet_spv::compile_rdna_to_spirv(&ps_w, &opts(ShaderStage::Pixel, ps_va)).map_err(|e| format!("PS: {e}"))?.spirv
     };
-    Ok((v.spirv, p))
+    Ok(ProgramSpirv { first: v.spirv, pixel: p, subgroup_size: v.subgroup_size })
 }
 
 /// Workgroup LDS of a compiled NGG shader (12 B used by 7,492 of 7,498 dumped; the largest
@@ -306,18 +335,20 @@ pub const NGG_DEFAULT_RSRC: (u32, u32) = (0x022c_0343, 0x0009_0022);
 /// Compile an NGG program: the GS as `MeshEXT` (user data from s16, `m6_p3a1_results.md` 4.3)
 /// and, when present, the PS with the usual pixel ABI. An empty `ps` gives an empty module.
 pub fn compile_native_mesh_at(gs: &[u8], ps: &[u8], rsrc: (u32, u32), gs_va: Option<u64>, ps_va: Option<u64>) -> Result<(Vec<u32>, Vec<u32>), String> {
-    compile_native_mesh_at_with_sparse(gs, ps, rsrc, gs_va, ps_va, None)
+    compile_native_mesh_spirv(gs, ps, rsrc, gs_va, ps_va, None).map(ProgramSpirv::into_pair)
 }
 
-/// [`compile_native_mesh_at`] with an explicit per-job `sparse_va` mode snapshot.
-pub fn compile_native_mesh_at_with_sparse(
+
+/// [`compile_native_mesh_at`] with an explicit per-job `sparse_va` mode snapshot and the mesh
+/// stage's subgroup size.
+pub fn compile_native_mesh_spirv(
     gs: &[u8],
     ps: &[u8],
     rsrc: (u32, u32),
     gs_va: Option<u64>,
     ps_va: Option<u64>,
     sparse_va: Option<bool>,
-) -> Result<(Vec<u32>, Vec<u32>), String> {
+) -> Result<ProgramSpirv, String> {
     use hamlet_ir::{CompileOptions, ShaderAbi, ShaderStage};
     let (r1, r2) = if rsrc == (0, 0) { NGG_DEFAULT_RSRC } else { rsrc };
     let gs_w = words(gs);
@@ -344,6 +375,6 @@ pub fn compile_native_mesh_at_with_sparse(
         let opts = CompileOptions { probe: probe_for(ps), ..opts }; // @probe
         hamlet_spv::compile_rdna_to_spirv(&ps_w, &opts).map_err(|e| format!("PS: {e}"))?.spirv
     };
-    Ok((m.spirv, p))
+    Ok(ProgramSpirv { first: m.spirv, pixel: p, subgroup_size: m.subgroup_size })
 }
 

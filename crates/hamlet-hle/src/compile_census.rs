@@ -8,11 +8,16 @@
 //! Geometry blobs (RDNA 2 NGG primitive shaders) compile as `MeshEXT` with the measured NGG
 //! ABI (`m6_p3a1_results.md` section 4: GS `RSRC1 = 0x022c0343`, `RSRC2 = 0x00090022`,
 //! 17 user SGPRs) and 16 KiB of workgroup LDS.
+//!
+//! Every guest Wave64 mesh / compute program also gets its Static Wave32 Narrowing verdict
+//! (`hamlet_ir::can_narrow_wave32`, M7-V3 ticket 04): report only, it never changes lowering.
 
 use anyhow::Result;
-use hamlet_ir::{CompileOptions, ShaderAbi, ShaderStage};
+use hamlet_ir::{
+    CompileOptions, MeshExportPlan, NarrowReport, NarrowVerdict, ShaderAbi, ShaderStage, lower_program,
+};
 use hamlet_rdna::census_program;
-use hamlet_spv::{SpvError, compile_rdna_to_spirv, validate_spirv};
+use hamlet_spv::{SpvError, compile_rdna_to_spirv, narrow_wave32_verdict, validate_spirv};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +42,21 @@ pub struct ShaderRow {
     pub spirv_words: Option<usize>,
     /// Control-flow class (`A` single block, `B` acyclic, `C` loops, `D` irreducible).
     pub cfg_class: Option<char>,
+    /// Compiled Mesh GS: the Direct Mesh Export verdict with its reason (M7-V3).
+    pub mesh_export_plan: Option<String>,
+    /// Typed verdict behind `mesh_export_plan`, for the stage totals.
+    #[serde(skip)]
+    pub mesh_export_verdict: Option<MeshExportPlan>,
+    /// Static Wave32 Narrowing verdict: `None` = not applicable (not a guest Wave64 mesh /
+    /// compute program, or decode / lowering failed); `"ok"`; or
+    /// `"<rule>@0x<pc>: <instruction>"` for the first violation.
+    pub narrow_wave32: Option<String>,
+    /// Every violation's rule -> count (empty when narrowable or not applicable).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub narrow_wave32_rules: BTreeMap<String, usize>,
+    /// Verdict behind `narrow_wave32`, for the totals.
+    #[serde(skip)]
+    pub narrow_verdict: Option<NarrowVerdict>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -46,7 +66,31 @@ pub struct StageTotals {
     pub compile_attempted: usize,
     pub compile_ok: usize,
     pub spirv_val_ok: usize,
+    /// Compiled Mesh GS with a `Direct` export plan (M7-V3).
+    pub direct: usize,
+    /// Compiled Mesh GS with a `Staged` export plan, by reason kind.
+    pub staged_by_reason: BTreeMap<String, usize>,
+    /// Rows with a narrowing verdict (guest Wave64 mesh / compute that lowered).
+    pub narrow_applicable: usize,
+    /// Rows `can_narrow_wave32` accepts.
+    pub narrowed: usize,
+    /// Rejected rows by the rule of their first violation.
+    pub rejected_by_rule: BTreeMap<String, usize>,
 }
+
+impl StageTotals {
+    /// Count one row's `MeshExportPlan` (rows without one are not counted).
+    fn add_mesh_export_plan(&mut self, plan: Option<&MeshExportPlan>) {
+        match plan {
+            Some(MeshExportPlan::Direct { .. }) => self.direct += 1,
+            Some(MeshExportPlan::Staged(r)) => *self.staged_by_reason.entry(r.kind().to_string()).or_default() += 1,
+            None => {}
+        }
+    }
+}
+
+/// Hot Mesh GS of `saves-house` (hash prefixes, M7-V3 spec): Direct Mesh Export must cover them.
+pub const HOT_MESH_GS: [&str; 3] = ["bd395566", "162af6a4", "5ef77f6f"];
 
 #[derive(Debug, Serialize)]
 pub struct CompileCensus {
@@ -64,6 +108,33 @@ pub struct CompileCensus {
     /// spirv-val first error line -> shaders.
     pub val_errors: BTreeMap<String, usize>,
     pub shaders: Vec<ShaderRow>,
+}
+
+/// Hot shader hashes of the M7-V3 spec (Decision 7): their verdicts are printed separately.
+pub const NARROW_HOT_SET: [&str; 4] = ["bd395566", "162af6a4", "5ef77f6f", "cc3f6347"];
+
+/// Row text of a narrowing report: `"ok"` or `"<rule>@0x<pc>: <instruction>"`.
+fn narrow_text(report: &NarrowReport, prog: &hamlet_rdna::Program) -> String {
+    match report.verdict {
+        NarrowVerdict::Ok => "ok".to_string(),
+        NarrowVerdict::Reject { rule, pc } => {
+            let inst = prog
+                .instructions
+                .iter()
+                .find(|d| d.pc_bytes == pc)
+                .map(|d| format!("{:?}", d.op).chars().take(160).collect::<String>())
+                .unwrap_or_default();
+            format!("{rule}@0x{pc:x}: {inst}")
+        }
+    }
+}
+
+fn narrow_rule_counts(report: &NarrowReport) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for v in &report.violations {
+        *m.entry(v.rule.as_str().to_string()).or_default() += 1;
+    }
+    m
 }
 
 fn stage_of(name: &str) -> &str {
@@ -197,6 +268,11 @@ fn census_one(path: &Path, validate: bool, code_va: Option<u64>) -> Option<Shade
         abi_source: if code_va.is_some() { "fixed+code_va" } else { "fixed" },
         spirv_words: None,
         cfg_class: None,
+        mesh_export_plan: None,
+        mesh_export_verdict: None,
+        narrow_wave32: None,
+        narrow_wave32_rules: BTreeMap::new(),
+        narrow_verdict: None,
     };
     let stage = match stage_name.as_str() {
         "Compute" => ShaderStage::Compute,
@@ -205,11 +281,29 @@ fn census_one(path: &Path, validate: bool, code_va: Option<u64>) -> Option<Shade
         "Geometry" => ShaderStage::Mesh,
         _ => return Some(row),
     };
-    match compile_rdna_to_spirv(&words, &opts_for(stage, code_va)) {
+    let opts = opts_for(stage, code_va);
+    let compiled = compile_rdna_to_spirv(&words, &opts);
+    // Narrowing verdict: from the compile result, or from the lowered IR when emission failed.
+    if let Ok(prog) = hamlet_rdna::decode_program(&words) {
+        let narrow = match &compiled {
+            Ok(c) => c.narrow_wave32.clone(),
+            Err(_) => lower_program(&prog, &opts)
+                .ok()
+                .and_then(|ir| narrow_wave32_verdict(&ir, &opts)),
+        };
+        if let Some(n) = &narrow {
+            row.narrow_wave32 = Some(narrow_text(n, &prog));
+            row.narrow_wave32_rules = narrow_rule_counts(n);
+            row.narrow_verdict = Some(n.verdict);
+        }
+    }
+    match compiled {
         Ok(c) => {
             row.compile_ok = Some(true);
             row.spirv_words = Some(c.spirv.len());
             row.cfg_class = Some(c.cfg_class.letter());
+            row.mesh_export_plan = c.mesh_export_plan.map(|p| p.to_string());
+            row.mesh_export_verdict = c.mesh_export_plan;
             if validate {
                 match validate_spirv(&c.spirv) {
                     Ok(()) => row.spirv_val_ok = Some(true),
@@ -268,6 +362,49 @@ fn print_cfg_and_size(shaders: &[ShaderRow]) {
             w[w.len() - 1],
             total
         );
+    }
+}
+
+/// M7-V3: Direct Mesh Export coverage per stage and the verdict of every hot Mesh GS present.
+fn print_mesh_export_plan(stages: &BTreeMap<String, StageTotals>, shaders: &[ShaderRow]) {
+    for (s, t) in stages {
+        if t.direct == 0 && t.staged_by_reason.is_empty() {
+            continue;
+        }
+        let staged: usize = t.staged_by_reason.values().sum();
+        println!("-- {s} mesh export plan: direct {} / staged {staged} of {} compiled", t.direct, t.compile_ok);
+        for (k, n) in &t.staged_by_reason {
+            println!("{n:6} staged {k}");
+        }
+    }
+    for hot in HOT_MESH_GS {
+        let mut found = false;
+        for r in shaders.iter().filter(|r| r.stage == "Geometry" && r.hash.starts_with(hot)) {
+            found = true;
+            println!("hot {} {}", r.hash, r.mesh_export_plan.as_deref().unwrap_or("(not compiled)"));
+        }
+        if !found {
+            println!("hot {hot} absent");
+        }
+    }
+}
+
+/// M7-V3 ticket 04: Static Wave32 Narrowing totals per stage and the hot-set verdicts.
+fn print_narrow(stages: &BTreeMap<String, StageTotals>, shaders: &[ShaderRow]) {
+    println!("-- narrow_wave32 (guest Wave64 mesh / compute):");
+    for (s, t) in stages.iter().filter(|(_, t)| t.narrow_applicable > 0) {
+        println!("{s:9} narrowed {:5}/{:5}", t.narrowed, t.narrow_applicable);
+        let mut v: Vec<_> = t.rejected_by_rule.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (rule, n) in v {
+            println!("    {n:6} {rule}");
+        }
+    }
+    println!("-- narrow_wave32 hot set:");
+    for h in NARROW_HOT_SET {
+        for r in shaders.iter().filter(|r| r.hash.starts_with(h)) {
+            println!("{} {}: {}", r.stage, r.hash, r.narrow_wave32.as_deref().unwrap_or("n/a"));
+        }
     }
 }
 
@@ -341,6 +478,11 @@ pub fn run(
                                 abi_source: "fixed",
                                 spirv_words: None,
                                 cfg_class: None,
+                                mesh_export_plan: None,
+                                mesh_export_verdict: None,
+                                narrow_wave32: None,
+                                narrow_wave32_rules: BTreeMap::new(),
+                                narrow_verdict: None,
                             })
                         }
                     };
@@ -374,6 +516,18 @@ pub fn run(
             t.compile_ok += usize::from(ok);
         }
         t.spirv_val_ok += usize::from(r.spirv_val_ok == Some(true));
+        match r.narrow_verdict {
+            None => {}
+            Some(NarrowVerdict::Ok) => {
+                t.narrow_applicable += 1;
+                t.narrowed += 1;
+            }
+            Some(NarrowVerdict::Reject { rule, .. }) => {
+                t.narrow_applicable += 1;
+                *t.rejected_by_rule.entry(rule.as_str().to_string()).or_default() += 1;
+            }
+        }
+        t.add_mesh_export_plan(r.mesh_export_verdict.as_ref());
         for (k, n) in &r.unsupported_kinds {
             *report.decode_kinds.entry(k.clone()).or_default() += n;
         }
@@ -426,6 +580,8 @@ pub fn run(
         println!("{l}");
     }
     print_cfg_and_size(&shaders);
+    print_mesh_export_plan(&report.stages, &shaders);
+    print_narrow(&report.stages, &shaders);
     report.shaders = shaders;
     if let Some(out) = json {
         if let Some(parent) = out.parent() {
@@ -435,4 +591,48 @@ pub fn run(
         println!("Saved compile census to {}", out.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hamlet_rdna::enc::RdnaAssembler;
+    use hamlet_rdna::kernels::{NggTriangle, kernel_ngg_triangle};
+    use hamlet_rdna::{ExpTarget, Inst, Operand, ScalarAlu1Op, ScalarDst, SoppHintOp};
+
+    fn write_blob(dir: &Path, name: &str, words: &[u32]) {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    /// M7-V3 ticket 03: every compiled Mesh GS row carries its `MeshExportPlan` and the stage
+    /// totals count `direct` and `staged_by_reason`.
+    #[test]
+    fn census_reports_mesh_export_plan_per_row_and_in_stage_totals() {
+        let dir = std::env::temp_dir().join(format!("hamlet_census_plan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_blob(&dir, "Geometry_00000000000000d1.bin", &kernel_ngg_triangle(NggTriangle { params: 1, clip: false }));
+        // `GS_ALLOC_REQ` then an export in the same phase.
+        let mut a = RdnaAssembler::new();
+        a.sop1(ScalarAlu1Op::MovB32, ScalarDst::M0, Operand::Literal((1 << 12) | 3));
+        a.inst(Inst::SoppHint { op: SoppHintOp::SendMsg, simm16: 9 });
+        a.inst(Inst::Exp { target: ExpTarget::Pos(0), en: 0xF, vsrc: [0, 1, 2, 3], compr: false, done: true, vm: false });
+        a.s_endpgm();
+        write_blob(&dir, "Geometry_00000000000000s1.bin", &a.finish());
+        let json = dir.join("census.json");
+
+        run(&dir, Some(json.clone()), false, None, None).unwrap();
+
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        let geo = &v["stages"]["Geometry"];
+        assert_eq!(geo["direct"], 1);
+        assert_eq!(geo["staged_by_reason"], serde_json::json!({ "ExportBeforeAllocPhase": 1 }));
+        let plans: Vec<&str> = v["shaders"].as_array().unwrap().iter().map(|r| r["mesh_export_plan"].as_str().unwrap()).collect();
+        assert_eq!(
+            plans,
+            ["Direct alloc_phase 2", "Staged ExportBeforeAllocPhase alloc @0x8 phase 0, exp @0xc phase 0"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

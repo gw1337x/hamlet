@@ -1150,12 +1150,13 @@ fn seam_ab_sparse_va_synchronized_fallback_when_vram_mirror_disabled_zero_vvl() 
     assert_ne!(&*cached_legacy, &*cached_sparse, "sparse and legacy SPIR-V modules must differ");
     validate_spirv(&cached_sparse).expect("spirv-val cached sparse");
 
-    // Verify explicit `get_or_compile_for_sparse` pinning & `purge_other_variants`:
+    // Verify explicit `get_or_compile_compute` pinning & `purge_other_variants`:
     // Even while process-wide mode is sparse (`true`), explicit `sparse_va = false` hits/compiles
     // the exact legacy module without cross-mode contamination, and purging drops old entries.
     let pinned_legacy = cache
-        .get_or_compile_for_sparse(&native_cs, &regs, None, false)
-        .expect("pinned legacy lookup");
+        .get_or_compile_compute(&native_cs, &regs, None, false)
+        .expect("pinned legacy lookup")
+        .spirv;
     assert_eq!(&*pinned_legacy, &*cached_legacy, "pinned legacy mode must match legacy SPIR-V");
     let keep_var = hamlet_spv::codegen_variant_for_sparse_va(true);
     assert_eq!(cache.purge_other_variants(keep_var), 1, "purge must evict the 1 stale legacy entry");

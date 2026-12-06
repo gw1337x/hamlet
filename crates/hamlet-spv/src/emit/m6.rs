@@ -678,7 +678,7 @@ impl SpvBuilder {
                 return Ok(());
             }
             let lane = self.read_operand_u32(i.srcs[1]);
-            let sel = self.u32_and_const(lane, if self.wave32 { 31 } else { 63 });
+            let sel = self.u32_and_const(lane, self.geom.guest_lane_select_mask());
             let me = self.op2(OP_I_EQUAL, self.ty_bool, self.val_lane_id, sel);
             let old = self.read_vgpr(i.vdst);
             let r = self.select(self.ty_u32, me, val, old);
@@ -1536,17 +1536,7 @@ impl SpvBuilder {
     /// `ds_append` (LDS form): one atomic add of `popcount(EXEC)` by the first active lane;
     /// every active lane gets the old counter value.
     fn emit_ds_append(&mut self, vdst: u8, off: u32) {
-        let n = if self.u32_masks() {
-            let lo = self.load_exec_u32();
-            self.op1(OP_BIT_COUNT, self.ty_u32, lo)
-        } else {
-            let exec = self.load_exec_u64();
-            let lo = self.u64_lo(exec);
-            let hi = self.u64_hi(exec);
-            let nlo = self.op1(OP_BIT_COUNT, self.ty_u32, lo);
-            let nhi = self.op1(OP_BIT_COUNT, self.ty_u32, hi);
-            self.op2(OP_I_ADD, self.ty_u32, nlo, nhi)
-        };
+        let n = self.exec_popcount();
         let m0 = self.load_var_u32(self.var_m0);
         let base = self.u32_and_const(m0, 0xFFFF);
         let dw = self.lds_dword_index(base, off);

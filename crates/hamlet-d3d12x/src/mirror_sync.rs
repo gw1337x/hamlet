@@ -29,6 +29,7 @@ const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
 const MEM_COMMIT: u32 = 0x1000;
+const ALL_4K_SLICES: u16 = 0xFFFF;
 
 /// Protection mode stored atomically per canonical 64 KiB page in [`MirrorVehSlot::prot_mode`].
 pub const PROT_MODE_RW: u8 = 0;
@@ -48,7 +49,8 @@ pub const TIER3_COLD_REARM_FRAMES: u32 = 16;
 /// Fast 8-way unrolled 64-bit content hash over a permanently RW 64 KiB `pool.cpu_view` page.
 /// Uses `AtomicU64::load(Ordering::Relaxed)` to avoid compiler load elision/tearing while
 /// hashing a live `pool.cpu_view` page, and multiplies every loaded word by an odd 64-bit mixing
-/// constant so equal XOR deltas across neighboring words cannot cancel out.
+/// constant then rotates, so equal XOR deltas across neighboring words (or confined to the same
+/// high bit within a lane) cannot cancel out.
 /// Always sets bit 0 (`| 1`) so `0` unambiguously means "unhashed / must sync".
 ///
 /// # Safety
@@ -62,6 +64,7 @@ unsafe fn hash_64k_page(base_va: usize) -> u64 {
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
     const K2: u64 = 0x94D0_49BB_1331_11EB;
     const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    const HASH_ROT: u32 = 29;
     // SAFETY: `base_va` is 8-byte aligned and committed for 64 KiB (`8192` u64s); `AtomicU64` has
     // identical size and alignment to `u64`.
     let words: &[AtomicU64; 8192] = unsafe { &*(base_va as *const [AtomicU64; 8192]) };
@@ -79,14 +82,16 @@ unsafe fn hash_64k_page(base_va: usize) -> u64 {
         let w5 = words[i + 5].load(Ordering::Relaxed);
         let w6 = words[i + 6].load(Ordering::Relaxed);
         let w7 = words[i + 7].load(Ordering::Relaxed);
-        h0 = (h0 ^ w0).wrapping_mul(K0);
-        h1 = (h1 ^ w1).wrapping_mul(K1);
-        h2 = (h2 ^ w2).wrapping_mul(K2);
-        h3 = (h3 ^ w3).wrapping_mul(K3);
-        h0 = (h0 ^ w4).wrapping_mul(K2);
-        h1 = (h1 ^ w5).wrapping_mul(K3);
-        h2 = (h2 ^ w6).wrapping_mul(K0);
-        h3 = (h3 ^ w7).wrapping_mul(K1);
+        // `rotate_left` after each multiply carries high-bit differences (a multiply only
+        // propagates upward) back into the low bits, so same-bit deltas in one lane cannot cancel.
+        h0 = (h0 ^ w0).wrapping_mul(K0).rotate_left(HASH_ROT);
+        h1 = (h1 ^ w1).wrapping_mul(K1).rotate_left(HASH_ROT);
+        h2 = (h2 ^ w2).wrapping_mul(K2).rotate_left(HASH_ROT);
+        h3 = (h3 ^ w3).wrapping_mul(K3).rotate_left(HASH_ROT);
+        h0 = (h0 ^ w4).wrapping_mul(K2).rotate_left(HASH_ROT);
+        h1 = (h1 ^ w5).wrapping_mul(K3).rotate_left(HASH_ROT);
+        h2 = (h2 ^ w6).wrapping_mul(K0).rotate_left(HASH_ROT);
+        h3 = (h3 ^ w7).wrapping_mul(K1).rotate_left(HASH_ROT);
         i += 8;
     }
     let mut h = h0 ^ h1.rotate_left(17) ^ h2.rotate_left(33) ^ h3.rotate_left(49);
@@ -208,12 +213,13 @@ impl MirrorVehSlot {
         self.is_hot_or_pinned() || self.overlapped_io_count.load(Ordering::Acquire) > 0
     }
 
-    /// Returns `true` if a host write covering `write_mask` on this slot must trigger a
-    /// `VramGpuDirty` readback first. Pool pages always read back (so sibling `PAGE_READONLY`
-    /// slices never fault with `ERROR_NOACCESS` and CPU writes are never lost while
-    /// `sync_tier3_page` skips `VramGpuDirty`); private Tier 1 pages skip disjoint 4 KiB slices
-    /// when `HAMLET_M7_V25_OPT` is active because their sibling slices are already `PAGE_READWRITE`
-    /// and tracked at 4 KiB granularity by `MEM_WRITE_WATCH`.
+    /// Returns `true` if a kernel-I/O or host write covering `write_mask` on this slot must
+    /// trigger a `VramGpuDirty` readback first. For kernel-I/O callers, pool pages always read
+    /// back (avoiding `ERROR_NOACCESS` across any sibling `PAGE_READONLY`/`PAGE_NOACCESS` slice);
+    /// private Tier 1 pages skip disjoint 4 KiB slices when `HAMLET_M7_V25_OPT` is active because
+    /// their sibling slices are already `PAGE_READWRITE` and tracked at 4 KiB granularity by
+    /// `MEM_WRITE_WATCH`. (Title CPU write faults on disjoint CPU slices of a partially
+    /// `VramGpuDirty` pool page bypass readback separately inside `handle_access_violation_lockfree`.)
     #[inline]
     fn write_hits_gpu_noaccess(&self, write_mask: u16) -> bool {
         if self.prot_mode.load(Ordering::Acquire) != PROT_MODE_GPU_NOACCESS {
@@ -224,6 +230,24 @@ impl MirrorVehSlot {
         }
         let armed = self.gpu_noaccess_4k_mask.load(Ordering::Acquire);
         armed == 0 || (armed & write_mask) != 0
+    }
+
+    /// Return a VA inside an armed `PAGE_NOACCESS` 4 KiB slice of `va_64k` overlapping
+    /// `write_mask` (falling back to the first armed slice if disjoint, or slice 0 when `armed == 0`),
+    /// so kernel-I/O callers invoking [`handle_access_violation_lockfree`] always enter the GPU
+    /// readback path instead of the disjoint CPU-slice fast path.
+    #[inline]
+    fn gpu_noaccess_fault_va(&self, va_64k: usize, write_mask: u16) -> usize {
+        let armed = self.gpu_noaccess_4k_mask.load(Ordering::Acquire);
+        let hit = armed & write_mask;
+        let slice_idx = if hit != 0 {
+            hit.trailing_zeros() as usize
+        } else if armed != 0 {
+            armed.trailing_zeros() as usize
+        } else {
+            0
+        };
+        va_64k + slice_idx * 4096
     }
 }
 
@@ -636,7 +660,7 @@ static ACTIVE_MIRROR_POOL: LazyLock<RwLock<Option<Arc<hamlet_vk::VramMirrorPool>
 fn virtual_protect_4k_mask(va_64k: usize, mask_4k: u16, protect: u32) {
     #[cfg(windows)]
     {
-        if mask_4k == 0xFFFF {
+        if mask_4k == ALL_4K_SLICES {
             let _ = virtual_protect_64k(va_64k, protect);
             return;
         }
@@ -784,20 +808,7 @@ fn gpu_readback_fault_handler(canon_hp: u64, fault_va_64k: usize, is_pool: bool,
         }
         return true;
     };
-    slot.gpu_noaccess_4k_mask.store(0, Ordering::Release);
     if demoted_to_pinned {
-        if is_pool {
-            slot.hot_writer_demoted.store(true, Ordering::Release);
-            slot.pinned_host_no_rearm.store(true, Ordering::Release);
-            slot.last_sync_hash.store(0, Ordering::Release);
-            slot.cold_frames.store(0, Ordering::Release);
-            slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
-            slot.tier3_dirty.store(true, Ordering::Release);
-            mark_slot_dirty(slot_id);
-        } else {
-            slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
-            slot.tier3_dirty.store(false, Ordering::Release);
-        }
         if fault_va_64k != 0 {
             let _ = virtual_protect_64k(fault_va_64k, PAGE_READWRITE);
         }
@@ -810,13 +821,26 @@ fn gpu_readback_fault_handler(canon_hp: u64, fault_va_64k: usize, is_pool: bool,
                 let _ = virtual_protect_64k(alias_va, PAGE_READWRITE);
             }
         }
+        slot.gpu_noaccess_4k_mask.store(0, Ordering::Release);
+        if is_pool {
+            slot.hot_writer_demoted.store(true, Ordering::Release);
+            slot.pinned_host_no_rearm.store(true, Ordering::Release);
+            slot.last_sync_hash.store(0, Ordering::Release);
+            slot.cold_frames.store(0, Ordering::Release);
+            slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
+            slot.tier3_dirty.store(true, Ordering::Release);
+            mark_slot_dirty(slot_id);
+        } else {
+            slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
+            slot.tier3_dirty.store(false, Ordering::Release);
+        }
     } else if is_pool {
         let hot = slot.is_hot_or_pinned();
         let io_pinned = slot.is_io_pinned();
         if is_write || hot || io_pinned {
-            slot.prot_mode.store(if hot || io_pinned { PROT_MODE_RW } else { PROT_MODE_TIER3_RO }, Ordering::Release);
-            slot.tier3_dirty.store(true, Ordering::Release);
-            mark_slot_dirty(slot_id);
+            // STRICT ORDER: restore `PAGE_READWRITE` BEFORE publishing `tier3_dirty` +
+            // `mark_slot_dirty` so Phase 2 can never re-arm `PAGE_READONLY` and then be
+            // overwritten by a late `VirtualProtect(PAGE_READWRITE)` leaving the page RW + clean.
             if fault_va_64k != 0 {
                 let _ = virtual_protect_64k(fault_va_64k, PAGE_READWRITE);
             }
@@ -840,10 +864,13 @@ fn gpu_readback_fault_handler(canon_hp: u64, fault_va_64k: usize, is_pool: bool,
                     }
                 }
             }
+            slot.gpu_noaccess_4k_mask.store(0, Ordering::Release);
+            slot.prot_mode.store(if hot || io_pinned { PROT_MODE_RW } else { PROT_MODE_TIER3_RO }, Ordering::Release);
+            slot.tier3_dirty.store(true, Ordering::Release);
+            mark_slot_dirty(slot_id);
         } else {
             // Read fault on a pool page: transition to Tier 3 PAGE_READONLY so future CPU reads
             // run at full DDR5 speed and any future CPU write traps into Tier 3 cleanly.
-            slot.prot_mode.store(PROT_MODE_TIER3_RO, Ordering::Release);
             if fault_va_64k != 0 {
                 let _ = virtual_protect_64k(fault_va_64k, PAGE_READONLY);
             }
@@ -856,9 +883,17 @@ fn gpu_readback_fault_handler(canon_hp: u64, fault_va_64k: usize, is_pool: bool,
                     }
                 }
             }
+            slot.gpu_noaccess_4k_mask.store(0, Ordering::Release);
+            slot.prot_mode.store(PROT_MODE_TIER3_RO, Ordering::Release);
+            if slot.tier3_dirty.load(Ordering::Acquire) {
+                // Preserve any prior CPU write in `cpu_view` (left intact by diff-only readback)
+                // so the next Phase 2 uploads it after the page exits `PROT_MODE_GPU_NOACCESS`.
+                mark_slot_dirty(slot_id);
+            }
         }
     } else {
         // Private Tier 1 page: already `PAGE_READWRITE` and tracked by `MEM_WRITE_WATCH`.
+        slot.gpu_noaccess_4k_mask.store(0, Ordering::Release);
         slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
     }
     true
@@ -880,8 +915,10 @@ pub fn set_active_vram_mirror(pool: Option<Arc<hamlet_vk::VramMirrorPool>>) {
 }
 
 /// Arm `PAGE_NOACCESS` on title **Host Shadow** aliases for canonical `(canon_hp, mask_4k)` pages
-/// that the GPU just wrote (`VramGpuDirty`). Protects only the GPU-written 4 KiB slices on
-/// private Tier 1 pages so disjoint 4 KiB CPU slices never fault, skips tightening while
+/// that the GPU just wrote (`VramGpuDirty`). Protects only the GPU-written 4 KiB slices (private
+/// Tier 1 pages keep disjoint CPU slices on `MEM_WRITE_WATCH`; pool aliases keep their Tier 3
+/// state — `PAGE_READONLY`, or `PAGE_READWRITE` hot slices synced by the per-frame hash pass via
+/// `sync_tier3_page`'s CPU-slice upload), skips tightening while
 /// `slot.io_pin_count > 0` (leaving `PAGE_READWRITE` until kernel I/O finishes), and NEVER
 /// protects `pool.cpu_view`.
 ///
@@ -911,11 +948,46 @@ pub fn arm_gpu_dirty_noaccess_for_pages(canon_pages: &[(u64, u16)]) {
             mark_slot_dirty(slot_id);
             continue;
         }
-        slot.gpu_noaccess_4k_mask.fetch_or(mask_4k, Ordering::Release);
-        slot.prot_mode.store(PROT_MODE_GPU_NOACCESS, Ordering::Release);
+        let opt = hamlet_vk::vram_mirror::m7_v25_opt_enabled();
+        let combined_mask = slot.gpu_noaccess_4k_mask.fetch_or(mask_4k, Ordering::AcqRel) | mask_4k;
+        let prev_mode = slot.prot_mode.swap(PROT_MODE_GPU_NOACCESS, Ordering::AcqRel);
         if is_pool {
-            // Protect every title section alias, NEVER `pool.cpu_view`!
-            if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
+            if opt {
+                let stays_rw = slot.stays_rw();
+                if stays_rw {
+                    g.remove_active_slot(slot_id);
+                    if !g.tier3_hot_pos.contains_key(&slot_id) {
+                        slot.last_sync_hash.store(0, Ordering::Release);
+                        g.add_hot_slot(slot_id);
+                    }
+                } else {
+                    g.add_active_slot(slot_id);
+                }
+                let was_dirty = slot.tier3_dirty.load(Ordering::Acquire);
+                let arm_fresh_cpu_ro = !stays_rw
+                    && !was_dirty
+                    && prev_mode == PROT_MODE_RW
+                    && combined_mask != ALL_4K_SLICES;
+                // Protect every title section alias, NEVER `pool.cpu_view`!
+                if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
+                    for &alias_va in aliases {
+                        if arm_fresh_cpu_ro {
+                            // Fresh non-hot pool page whose aliases are still `PAGE_READWRITE`:
+                            // arm sibling CPU slices `PAGE_READONLY` (matching `register_section_view`)
+                            // so subsequent CPU writes fault and sync through Tier 3.
+                            virtual_protect_4k_mask(alias_va, !combined_mask, PAGE_READONLY);
+                        }
+                        virtual_protect_4k_mask(alias_va, mask_4k, PAGE_NOACCESS);
+                    }
+                }
+                if !stays_rw && (was_dirty || arm_fresh_cpu_ro) {
+                    // Keep dirty active slots (and freshly RO-armed pages whose prior CPU writes
+                    // landed while still `PAGE_READWRITE`) queued for Phase 2 so CPU-owned slices
+                    // upload and re-arm back to `PAGE_READONLY`.
+                    slot.tier3_dirty.store(true, Ordering::Release);
+                    mark_slot_dirty(slot_id);
+                }
+            } else if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
                 for &alias_va in aliases {
                     virtual_protect_4k_mask(alias_va, mask_4k, PAGE_NOACCESS);
                 }
@@ -1044,7 +1116,8 @@ pub fn disarm_gpu_noaccess_after_host_overwrite(canon_hp: u64) {
             slot.prot_mode.store(PROT_MODE_TIER3_RO, Ordering::Release);
             g.add_active_slot(slot_id);
         }
-        if io_pinned {
+        let was_dirty = slot.tier3_dirty.load(Ordering::Acquire);
+        if io_pinned || was_dirty {
             slot.tier3_dirty.store(true, Ordering::Release);
             mark_slot_dirty(slot_id);
         } else {
@@ -1305,6 +1378,17 @@ pub fn handle_access_violation_lockfree(fault_addr: usize, is_write: bool) -> bo
             slot.tier3_dirty.store(true, Ordering::Release);
             mark_slot_dirty(slot_id);
             VEH_WRITE_FAULTS.fetch_add(1, Ordering::Relaxed);
+            // If `arm_gpu_dirty_noaccess_for_pages` armed GPU slices on this page while we were
+            // calling `virtual_protect_64k`, immediately restore `PAGE_NOACCESS` on those GPU
+            // slices. Re-checking `!slot.is_io_pinned()` preserves §1 kernel-I/O safety (and
+            // `arm_gpu_dirty_noaccess_for_pages` never arms while `is_io_pinned()` is set).
+            let post_gpu = slot.gpu_noaccess_4k_mask.load(Ordering::Acquire);
+            if post_gpu != 0
+                && !slot.is_io_pinned()
+                && slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS
+            {
+                virtual_protect_4k_mask(va_64k, post_gpu, PAGE_NOACCESS);
+            }
             true
         }
         PROT_MODE_TIER3_RO => {
@@ -1333,6 +1417,50 @@ pub fn handle_access_violation_lockfree(fault_addr: usize, is_write: bool) -> bo
             false
         }
         PROT_MODE_GPU_NOACCESS => {
+            if hamlet_vk::vram_mirror::m7_v25_opt_enabled() {
+                let slice_bit = 1u16 << ((fault_addr >> 12) & 15);
+                let armed_mask = slot.gpu_noaccess_4k_mask.load(Ordering::Acquire);
+                if armed_mask != 0 && (armed_mask & slice_bit) == 0 {
+                    if is_write && slot.is_pool_page.load(Ordering::Acquire) {
+                        // Faulted on a CPU-owned `PAGE_READONLY` 4 KiB slice of a partially
+                        // `VramGpuDirty` pool page: handle as a lock-free Tier 3 write fault
+                        // WITHOUT triggering a synchronous GPU readback. Unprotect only the
+                        // faulting 4 KiB slice so GPU-owned sibling slices remain `PAGE_NOACCESS`.
+                        // STRICT ORDER: unprotect FIRST, THEN set `tier3_dirty` + `mark_slot_dirty`.
+                        virtual_protect_4k_mask(va_64k, slice_bit, PAGE_READWRITE);
+                        slot.tier3_dirty.store(true, Ordering::Release);
+                        mark_slot_dirty(slot_id);
+                        VEH_WRITE_FAULTS.fetch_add(1, Ordering::Relaxed);
+                        // Re-check against concurrent `arm_gpu_dirty_noaccess_for_pages` arming this slice.
+                        if (slot.gpu_noaccess_4k_mask.load(Ordering::Acquire) & slice_bit) == 0 {
+                            return true;
+                        }
+                        // Slice became GPU-owned concurrently: fall through to GPU readback below.
+                    } else if !is_write {
+                        if crate::sys::access_permitted(fault_addr, false) {
+                            // Benign stale-TLB read fault on a CPU-owned slice already permitting reads.
+                            return true;
+                        }
+                        if slot.is_pool_page.load(Ordering::Acquire)
+                            && let Some((state, prot, _, _)) = crate::sys::query_region(fault_addr)
+                            && state == MEM_COMMIT
+                            && (prot & 0xFF) == PAGE_NOACCESS
+                        {
+                            // Sibling alias CPU slice left `PAGE_NOACCESS` (e.g. contended prior
+                            // readback): recover just this CPU slice without stalling on GPU readback.
+                            let target_prot = if slot.stays_rw() || slot.is_io_pinned() {
+                                PAGE_READWRITE
+                            } else {
+                                PAGE_READONLY
+                            };
+                            virtual_protect_4k_mask(va_64k, slice_bit, target_prot);
+                            if (slot.gpu_noaccess_4k_mask.load(Ordering::Acquire) & slice_bit) == 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
             let fn_ptr = GPU_READBACK_HANDLER.load(Ordering::Acquire);
             if fn_ptr.is_null() {
                 return recover_unbacked_noaccess_page(va_64k) || crate::sys::access_permitted(fault_addr, is_write);
@@ -1698,9 +1826,14 @@ pub fn register_section_view(va: usize, len: usize, pool_id: u64, first_idx: usi
                 }
                 PROT_MODE_GPU_NOACCESS if !slot.is_io_pinned() => {
                     let m = slot.gpu_noaccess_4k_mask.load(Ordering::Acquire);
-                    if !hamlet_vk::vram_mirror::m7_v25_opt_enabled() || m == 0 || m == 0xFFFF {
+                    if !hamlet_vk::vram_mirror::m7_v25_opt_enabled() || m == 0 || m == ALL_4K_SLICES {
                         let _ = virtual_protect_64k(alias_va, PAGE_NOACCESS);
                     } else {
+                        // A fresh view maps `PAGE_READWRITE`: keep non-hot CPU slices Tier 3
+                        // tracked (`PAGE_READONLY`) so their writes still fault and sync.
+                        if !slot.is_hot_or_pinned() {
+                            virtual_protect_4k_mask(alias_va, !m, PAGE_READONLY);
+                        }
                         virtual_protect_4k_mask(alias_va, m, PAGE_NOACCESS);
                     }
                 }
@@ -1791,7 +1924,9 @@ pub fn arm_tier3_for_canonical_pages(
         let Some(slot) = VEH_SLOTS.get(slot_id) else {
             continue;
         };
-        if slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS {
+        let opt = hamlet_vk::vram_mirror::m7_v25_opt_enabled();
+        let is_gpu_noaccess = slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS;
+        if is_gpu_noaccess && !opt {
             continue;
         }
         if slot.stays_rw() {
@@ -1809,6 +1944,25 @@ pub fn arm_tier3_for_canonical_pages(
             slot.tier3_dirty.store(true, Ordering::Release);
             mark_slot_dirty(slot_id);
             let _ = copy_from_cpu_view(canon_hp);
+            continue;
+        }
+        if is_gpu_noaccess {
+            let gpu_mask = slot.gpu_noaccess_4k_mask.load(Ordering::Acquire);
+            if gpu_mask != 0
+                && gpu_mask != ALL_4K_SLICES
+                && !slot.readback_busy.load(Ordering::Acquire)
+            {
+                slot.tier3_dirty.store(false, Ordering::SeqCst);
+                slot.last_sync_hash.store(0, Ordering::Relaxed);
+                if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
+                    for &alias_va in aliases {
+                        virtual_protect_4k_mask(alias_va, !gpu_mask, PAGE_READONLY);
+                    }
+                }
+                let _ = copy_from_cpu_view(canon_hp);
+            } else if slot.tier3_dirty.load(Ordering::Acquire) {
+                mark_slot_dirty(slot_id);
+            }
             continue;
         }
         // Strict 3-step arming: (1) clear dirty -> (2) RO on all title aliases -> (3) copy from cpu_view.
@@ -1933,9 +2087,10 @@ fn sync_tier3_and_rearm_inner(frame_idx: u64, mut cb: Tier3CopyCb<'_>) -> (usize
         let mut candidates: Vec<(u32, u64, bool)> = Vec::with_capacity(hot_live);
         for &slot_id in &g.tier3_hot_slots {
             if let Some(slot) = VEH_SLOTS.get(slot_id) {
-                if slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS {
-                    continue;
-                }
+                // `PROT_MODE_GPU_NOACCESS` hot slots stay included: only their GPU-written 4 KiB
+                // slices are protected, so title writes to the remaining `PAGE_READWRITE` slices
+                // are tracked by nothing but this hash (`sync_tier3_page` uploads just those
+                // CPU-owned slices while the page is `VramGpuDirty`).
                 let canon_hp = slot.canonical_hp.load(Ordering::Acquire);
                 if canon_hp == 0 {
                     continue;
@@ -2005,8 +2160,38 @@ fn sync_tier3_and_rearm_inner(frame_idx: u64, mut cb: Tier3CopyCb<'_>) -> (usize
             } else {
                 &g.tier3_active_slots
             };
+            struct PartialAliasProtect {
+                slot_id: u32,
+                alias_va: usize,
+                mask: u16,
+            }
+            fn queue_slot_aliases(
+                aliases_map: &HashMap<u64, Vec<usize>>,
+                canon_hp: u64,
+                slot_id: u32,
+                is_gpu_noaccess: bool,
+                cpu_mask: u16,
+                full_vas: &mut Vec<usize>,
+                partial: &mut Vec<PartialAliasProtect>,
+            ) {
+                if let Some(aliases) = aliases_map.get(&canon_hp) {
+                    if is_gpu_noaccess {
+                        for &alias_va in aliases {
+                            partial.push(PartialAliasProtect {
+                                slot_id,
+                                alias_va,
+                                mask: cpu_mask,
+                            });
+                        }
+                    } else {
+                        full_vas.extend_from_slice(aliases);
+                    }
+                }
+            }
             let mut ro_alias_vas: Vec<usize> = Vec::new();
             let mut rw_alias_vas: Vec<usize> = Vec::new();
+            let mut partial_ro_aliases: Vec<PartialAliasProtect> = Vec::new();
+            let mut partial_rw_aliases: Vec<PartialAliasProtect> = Vec::new();
             let mut copy_only: Vec<u64> = Vec::new();
             let mut copy_and_hash: Vec<(u32, u64)> = Vec::new();
             for &slot_id in slot_slice {
@@ -2022,16 +2207,55 @@ fn sync_tier3_and_rearm_inner(frame_idx: u64, mut cb: Tier3CopyCb<'_>) -> (usize
                 if !already_hot && !ov_active && !io_pinned && !slot.tier3_dirty.load(Ordering::Acquire) {
                     continue;
                 }
-                if slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS {
+                let is_gpu_noaccess = slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS;
+                if is_gpu_noaccess && !opt {
                     continue;
                 }
+                let gpu_mask = if is_gpu_noaccess {
+                    slot.gpu_noaccess_4k_mask.load(Ordering::Acquire)
+                } else {
+                    0
+                };
+                if is_gpu_noaccess {
+                    if gpu_mask == 0 || slot.readback_busy.load(Ordering::Acquire) {
+                        // Concurrent VEH readback is active or finishing on this slot:
+                        // keep it queued for next frame without racing readback's VirtualProtect.
+                        mark_slot_dirty(slot_id);
+                        continue;
+                    }
+                    if gpu_mask == ALL_4K_SLICES {
+                        // All 16 slices are GPU-owned (`PAGE_NOACCESS`): nothing to upload or
+                        // re-arm on CPU slices, but still move hot/overlapped slots to
+                        // `tier3_hot_slots` (preserving `PROT_MODE_GPU_NOACCESS`). Any non-hot
+                        // `tier3_dirty` flag stays intact so a subsequent read-fault readback
+                        // re-queues it.
+                        if already_hot || ov_active {
+                            slot.tier3_dirty.store(false, Ordering::Release);
+                            slot.last_sync_hash.store(0, Ordering::Relaxed);
+                            newly_demoted.push(slot_id);
+                        } else if io_pinned {
+                            slot.tier3_dirty.store(true, Ordering::Release);
+                            mark_slot_dirty(slot_id);
+                        }
+                        continue;
+                    }
+                }
+                let cpu_mask = !gpu_mask;
                 let canon_hp = slot.canonical_hp.load(Ordering::Acquire);
                 if already_hot || ov_active {
-                    slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
-                    slot.tier3_dirty.store(false, Ordering::Release);
-                    if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
-                        rw_alias_vas.extend_from_slice(aliases);
+                    if !is_gpu_noaccess {
+                        slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
                     }
+                    slot.tier3_dirty.store(false, Ordering::Release);
+                    queue_slot_aliases(
+                        &g.aliases_by_canon_hp,
+                        canon_hp,
+                        slot_id,
+                        is_gpu_noaccess,
+                        cpu_mask,
+                        &mut rw_alias_vas,
+                        &mut partial_rw_aliases,
+                    );
                     if canon_hp != 0 {
                         copy_and_hash.push((slot_id, canon_hp));
                     }
@@ -2068,11 +2292,19 @@ fn sync_tier3_and_rearm_inner(frame_idx: u64, mut cb: Tier3CopyCb<'_>) -> (usize
                 slot.fault_streak.store(streak, Ordering::Relaxed);
                 if streak > TIER3_HOT_WRITER_STREAK_LIMIT {
                     slot.hot_writer_demoted.store(true, Ordering::Release);
-                    slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
-                    slot.tier3_dirty.store(false, Ordering::Release);
-                    if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
-                        rw_alias_vas.extend_from_slice(aliases);
+                    if !is_gpu_noaccess {
+                        slot.prot_mode.store(PROT_MODE_RW, Ordering::Release);
                     }
+                    slot.tier3_dirty.store(false, Ordering::Release);
+                    queue_slot_aliases(
+                        &g.aliases_by_canon_hp,
+                        canon_hp,
+                        slot_id,
+                        is_gpu_noaccess,
+                        cpu_mask,
+                        &mut rw_alias_vas,
+                        &mut partial_rw_aliases,
+                    );
                     if canon_hp != 0 {
                         copy_and_hash.push((slot_id, canon_hp));
                     }
@@ -2080,14 +2312,24 @@ fn sync_tier3_and_rearm_inner(frame_idx: u64, mut cb: Tier3CopyCb<'_>) -> (usize
                     HOT_WRITER_DEMOTIONS.fetch_add(1, Ordering::Relaxed);
                 } else {
                     // STRICT ORDER (Ticket 04):
-                    // (1) clear dirty bit -> (2) PAGE_READONLY across ALL title aliases -> (3) copy from cpu_view.
+                    // (1) clear dirty bit -> (2) PAGE_READONLY across ALL title aliases (only
+                    //     CPU-owned `!gpu_mask` slices when `PROT_MODE_GPU_NOACCESS`) -> (3) copy
+                    //     from cpu_view (`sync_tier3_page` uploads `!gpu_written_4k_mask`).
                     // Normal RO re-arms never read `last_sync_hash`, so skip the 64 KiB hash!
                     slot.tier3_dirty.store(false, Ordering::SeqCst);
                     slot.last_sync_hash.store(0, Ordering::Relaxed);
-                    slot.prot_mode.store(PROT_MODE_TIER3_RO, Ordering::Release);
-                    if let Some(aliases) = g.aliases_by_canon_hp.get(&canon_hp) {
-                        ro_alias_vas.extend_from_slice(aliases);
+                    if !is_gpu_noaccess {
+                        slot.prot_mode.store(PROT_MODE_TIER3_RO, Ordering::Release);
                     }
+                    queue_slot_aliases(
+                        &g.aliases_by_canon_hp,
+                        canon_hp,
+                        slot_id,
+                        is_gpu_noaccess,
+                        cpu_mask,
+                        &mut ro_alias_vas,
+                        &mut partial_ro_aliases,
+                    );
                     if canon_hp != 0 {
                         copy_only.push(canon_hp);
                     }
@@ -2103,6 +2345,22 @@ fn sync_tier3_and_rearm_inner(frame_idx: u64, mut cb: Tier3CopyCb<'_>) -> (usize
                 }
                 for alias_va in ro_alias_vas {
                     let _ = virtual_protect_64k(alias_va, PAGE_READONLY);
+                }
+            }
+            for p in partial_rw_aliases {
+                if let Some(slot) = VEH_SLOTS.get(p.slot_id)
+                    && slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS
+                {
+                    virtual_protect_4k_mask(p.alias_va, p.mask, PAGE_READWRITE);
+                }
+            }
+            for p in partial_ro_aliases {
+                if let Some(slot) = VEH_SLOTS.get(p.slot_id)
+                    && slot.prot_mode.load(Ordering::Acquire) == PROT_MODE_GPU_NOACCESS
+                    && !slot.is_hot_or_pinned()
+                    && !slot.is_io_pinned()
+                {
+                    virtual_protect_4k_mask(p.alias_va, p.mask, PAGE_READONLY);
                 }
             }
             // Step (3): stream copies while `POOL_REGISTRY.read()` pins `cpu_view`.
@@ -2481,7 +2739,7 @@ pub fn begin_kernel_write_target(buf: usize, len: usize) -> KernelIoGuard {
                 && let Some(slot) = VEH_SLOTS.get(slot_id)
             {
                 if slot.write_hits_gpu_noaccess(write_mask) {
-                    let _ = handle_access_violation_lockfree(cur, true);
+                    let _ = handle_access_violation_lockfree(slot.gpu_noaccess_fault_va(cur, write_mask), true);
                 }
             } else {
                 let canon_hp = CANON_RADIX.lookup_lockfree(cur);
@@ -2569,7 +2827,7 @@ pub fn prepare_kernel_write_target(buf: usize, len: usize) {
             && let Some(slot) = VEH_SLOTS.get(slot_id)
         {
             if slot.write_hits_gpu_noaccess(write_mask) {
-                let _ = handle_access_violation_lockfree(cur, true);
+                let _ = handle_access_violation_lockfree(slot.gpu_noaccess_fault_va(cur, write_mask), true);
                 any_touched = true;
             }
         } else {
@@ -3058,6 +3316,31 @@ mod tests {
         assert_ne!(h_0_4, base_h, "equal XOR deltas at w0 and w4 must not cancel");
     }
 
+    /// M7-V2.5b vertex spikes: a per-word `(h ^ w) * K` step never carries a high-bit difference
+    /// into lower bits, so two changes confined to the same high bit in one lane (e.g. two
+    /// float32 sign flips at bit 63, as in animation data) cancelled and the Tier 3 hash-skip
+    /// left stale bytes on the GPU. Every single-bit pair must change the hash.
+    #[test]
+    fn hash_64k_page_detects_paired_same_bit_changes_in_one_lane() {
+        let mut page = vec![0u64; (GUEST_PAGE_SIZE as usize) / 8];
+        for (i, w) in page.iter_mut().enumerate() {
+            *w = (i as u64).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x3C6E_F372_FE94_F82B;
+        }
+        // SAFETY: `page` is 8-byte aligned and owns 64 KiB (`8192` u64s).
+        let base_h = unsafe { hash_64k_page(page.as_ptr() as usize) };
+        for bit in [31u32, 32, 47, 62, 63] {
+            for (a, b) in [(0usize, 8usize), (0, 4), (1, 4001), (7, 8191), (100, 104)] {
+                page[a] ^= 1u64 << bit;
+                page[b] ^= 1u64 << bit;
+                // SAFETY: as above.
+                let h = unsafe { hash_64k_page(page.as_ptr() as usize) };
+                page[a] ^= 1u64 << bit;
+                page[b] ^= 1u64 << bit;
+                assert_ne!(h, base_h, "bit {bit} changes at words {a} and {b} must not cancel");
+            }
+        }
+    }
+
     /// M7-V2.5b P1 shutdown AV: disarming a tracked page restores `PAGE_READWRITE` and then
     /// clears its VEH radix entry, so a thread that faulted while the page was still
     /// `PAGE_NOACCESS` reaches the VEH with no radix entry. If the page now permits the access,
@@ -3065,17 +3348,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn veh_retries_fault_whose_protection_was_disarmed_before_lookup() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
-            fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
-        }
-        const MEM_RESERVE: u32 = 0x2000;
-        const MEM_RELEASE: u32 = 0x8000;
-        let len = GUEST_PAGE_SIZE as usize;
-        // SAFETY: fresh private allocation owned by this test.
-        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
+        let base = alloc_test_64k_page();
         assert!(VEH_RADIX.lookup_lockfree(base).is_none());
 
         assert!(handle_access_violation_lockfree(base + 0x40, false), "read on a now-RW page must be retried");
@@ -3093,7 +3366,352 @@ mod tests {
             !handle_access_violation_lockfree(base, false),
             "a fault on untracked inaccessible memory must reach the next handler"
         );
-        // SAFETY: `base` came from `VirtualAlloc` above.
+        free_test_64k_page(base);
+    }
+
+    #[cfg(windows)]
+    fn alloc_test_64k_page() -> usize {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+        }
+        const MEM_RESERVE: u32 = 0x2000;
+        // SAFETY: fresh 64 KiB private allocation owned by the test.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                GUEST_PAGE_SIZE as usize,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        assert_eq!(p & (GUEST_PAGE_SIZE as usize - 1), 0);
+        p
+    }
+
+    #[cfg(windows)]
+    fn free_test_64k_page(base: usize) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+        }
+        const MEM_RELEASE: u32 = 0x8000;
+        // SAFETY: `base` came from `alloc_test_64k_page`.
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    fn slice_base_prot(alias_va: usize, slice_idx: usize) -> u32 {
+        let (_, prot, _, _) = crate::sys::query_region(alias_va + slice_idx * 4096)
+            .expect("test page slice must be committed");
+        prot & 0xFF
+    }
+
+    /// M7-V2.5c Root Cause #1: a dirty `tier3_active_slots` pool page that gets partially armed
+    /// `PROT_MODE_GPU_NOACCESS` before Phase 2 must STILL sync its CPU-owned slices and re-arm
+    /// `!gpu_noaccess_4k_mask` back to `PAGE_READONLY` (instead of dropping the dirty bit and
+    /// stranding CPU slices `PAGE_READWRITE` forever).
+    #[cfg(windows)]
+    #[test]
+    fn dirty_active_gpu_noaccess_slot_syncs_cpu_slices_and_rearms_ro() {
+        if !hamlet_vk::vram_mirror::m7_v25_opt_enabled() {
+            return;
+        }
+        let pool_id = 0x7001_0001u64;
+        let cpu_view = alloc_test_64k_page();
+        let alias_va = alloc_test_64k_page();
+        let canon_hp = (cpu_view as u64) >> GUEST_PAGE_SHIFT;
+
+        let _tracker = register_pool(pool_id, cpu_view, 1);
+        register_section_view(alias_va, GUEST_PAGE_SIZE as usize, pool_id, 0);
+        arm_tier3_for_canonical_pages(&[canon_hp], |_| true);
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READONLY);
+
+        // Title writes to CPU slice 0 -> VEH unprotects to RW and marks slot dirty.
+        assert!(handle_access_violation_lockfree(alias_va + 0x40, true));
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READWRITE);
+
+        // GPU submit writes to slice 1 (`0x0002`) before Phase 2 runs.
+        arm_gpu_dirty_noaccess_for_pages(&[(canon_hp, 0x0002)]);
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS);
+
+        // Phase 2 must sync CPU-owned slices and re-arm `!0x0002` back to `PAGE_READONLY`.
+        let mut synced = Vec::new();
+        let _ = sync_tier3_and_rearm(100, |hp| {
+            synced.push(hp);
+            true
+        });
+        assert!(
+            synced.contains(&canon_hp),
+            "Phase 2 must upload CPU-owned slices of a dirty partial PROT_MODE_GPU_NOACCESS active slot"
+        );
+        assert_eq!(
+            slice_base_prot(alias_va, 0),
+            PAGE_READONLY,
+            "CPU slice 0 must be re-armed PAGE_READONLY after Phase 2"
+        );
+        assert_eq!(
+            slice_base_prot(alias_va, 1),
+            PAGE_NOACCESS,
+            "GPU slice 1 must remain PAGE_NOACCESS after Phase 2"
+        );
+        assert_eq!(
+            slice_base_prot(alias_va, 2),
+            PAGE_READONLY,
+            "CPU slice 2 must be re-armed PAGE_READONLY after Phase 2"
+        );
+
+        unregister_section_view(alias_va, GUEST_PAGE_SIZE as usize);
+        unregister_pool(pool_id);
+        free_test_64k_page(alias_va);
+        free_test_64k_page(cpu_view);
+    }
+
+    /// M7-V2.5c Root Cause #2: arming a fresh non-hot pool page with partial `PAGE_NOACCESS`
+    /// must also protect sibling CPU slices `!mask_4k` as `PAGE_READONLY` and add the slot to
+    /// `tier3_active_slots` so CPU writes never silently go untracked.
+    #[cfg(windows)]
+    #[test]
+    fn arm_gpu_dirty_noaccess_fresh_pool_page_protects_cpu_slices_ro() {
+        if !hamlet_vk::vram_mirror::m7_v25_opt_enabled() {
+            return;
+        }
+        let pool_id = 0x7001_0002u64;
+        let cpu_view = alloc_test_64k_page();
+        let alias_va = alloc_test_64k_page();
+        let canon_hp = (cpu_view as u64) >> GUEST_PAGE_SHIFT;
+
+        let _tracker = register_pool(pool_id, cpu_view, 1);
+        register_section_view(alias_va, GUEST_PAGE_SIZE as usize, pool_id, 0);
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READWRITE);
+
+        // Arm GPU-dirty on slice 2 (`0x0004`) directly on a fresh non-hot pool page.
+        arm_gpu_dirty_noaccess_for_pages(&[(canon_hp, 0x0004)]);
+        assert_eq!(slice_base_prot(alias_va, 2), PAGE_NOACCESS);
+        assert_eq!(
+            slice_base_prot(alias_va, 0),
+            PAGE_READONLY,
+            "sibling CPU slice 0 on fresh pool page must be armed PAGE_READONLY"
+        );
+        assert_eq!(
+            slice_base_prot(alias_va, 3),
+            PAGE_READONLY,
+            "sibling CPU slice 3 on fresh pool page must be armed PAGE_READONLY"
+        );
+        {
+            let g = POOL_REGISTRY.read().unwrap_or_else(|p| p.into_inner());
+            let slot_id = *g.slot_by_canon_hp.get(&canon_hp).expect("slot exists");
+            assert!(
+                g.tier3_active_pos.contains_key(&slot_id),
+                "fresh non-hot partial GPU-dirty pool slot must be registered in tier3_active_slots"
+            );
+        }
+        // Any CPU writes made while the fresh page was still `PAGE_READWRITE` must also sync on
+        // the very next Phase 2 without waiting for another write fault.
+        let mut synced = Vec::new();
+        let _ = sync_tier3_and_rearm(150, |hp| {
+            synced.push(hp);
+            true
+        });
+        assert!(
+            synced.contains(&canon_hp),
+            "fresh partial GPU-dirty pool page must flush pre-arm CPU writes on next Phase 2"
+        );
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READONLY);
+        assert_eq!(slice_base_prot(alias_va, 2), PAGE_NOACCESS);
+
+        unregister_section_view(alias_va, GUEST_PAGE_SIZE as usize);
+        unregister_pool(pool_id);
+        free_test_64k_page(alias_va);
+        free_test_64k_page(cpu_view);
+    }
+
+    /// M7-V2.5c Root Cause #3: a VEH write fault on a CPU-owned `PAGE_READONLY` slice of a
+    /// partially `PROT_MODE_GPU_NOACCESS` pool page must take the fast Tier 3 path (unprotect
+    /// CPU slice + mark dirty) WITHOUT invoking `GPU_READBACK_HANDLER`, while a fault on a
+    /// GPU-owned `PAGE_NOACCESS` slice (or `begin_kernel_write_target` overlapping it) still
+    /// invokes `GPU_READBACK_HANDLER`.
+    #[cfg(windows)]
+    #[test]
+    fn veh_disjoint_cpu_slice_write_on_partial_gpu_noaccess_skips_readback() {
+        if !hamlet_vk::vram_mirror::m7_v25_opt_enabled() {
+            return;
+        }
+        struct ReadbackHandlerGuard(*mut c_void);
+        impl Drop for ReadbackHandlerGuard {
+            fn drop(&mut self) {
+                GPU_READBACK_HANDLER.store(self.0, Ordering::Release);
+            }
+        }
+        static TEST_RB_CALLS: AtomicU32 = AtomicU32::new(0);
+        fn fake_readback(_canon_hp: u64, fault_va_64k: usize, _is_pool: bool, _is_write: bool) -> bool {
+            TEST_RB_CALLS.fetch_add(1, Ordering::AcqRel);
+            if let Some(slot_id) = VEH_RADIX.lookup_lockfree(fault_va_64k)
+                && let Some(slot) = VEH_SLOTS.get(slot_id)
+            {
+                let _ = virtual_protect_64k(fault_va_64k, PAGE_READWRITE);
+                slot.gpu_noaccess_4k_mask.store(0, Ordering::Release);
+                slot.prot_mode.store(PROT_MODE_TIER3_RO, Ordering::Release);
+                slot.tier3_dirty.store(true, Ordering::Release);
+                mark_slot_dirty(slot_id);
+                return true;
+            }
+            false
+        }
+
+        TEST_RB_CALLS.store(0, Ordering::Release);
+        let _rb_guard = ReadbackHandlerGuard(
+            GPU_READBACK_HANDLER.swap(fake_readback as *mut c_void, Ordering::AcqRel),
+        );
+
+        let pool_id = 0x7001_0003u64;
+        let cpu_view = alloc_test_64k_page();
+        let alias_va = alloc_test_64k_page();
+        let canon_hp = (cpu_view as u64) >> GUEST_PAGE_SHIFT;
+
+        let _tracker = register_pool(pool_id, cpu_view, 1);
+        register_section_view(alias_va, GUEST_PAGE_SIZE as usize, pool_id, 0);
+        arm_tier3_for_canonical_pages(&[canon_hp], |_| true);
+        arm_gpu_dirty_noaccess_for_pages(&[(canon_hp, 0x0002)]);
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READONLY);
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS);
+        assert_eq!(slice_base_prot(alias_va, 2), PAGE_READONLY);
+
+        // Write fault on CPU-owned slice 0 must NOT invoke `GPU_READBACK_HANDLER`.
+        assert!(handle_access_violation_lockfree(alias_va + 0x100, true));
+        assert_eq!(
+            TEST_RB_CALLS.load(Ordering::Acquire),
+            0,
+            "write fault on CPU-owned slice 0 must NOT trigger synchronous GPU readback"
+        );
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READWRITE);
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS);
+        assert_eq!(slice_base_prot(alias_va, 2), PAGE_READONLY);
+
+        // Phase 2 uploads CPU slices and re-arms slice 0 back to `PAGE_READONLY`.
+        let mut synced = Vec::new();
+        let _ = sync_tier3_and_rearm(200, |hp| {
+            synced.push(hp);
+            true
+        });
+        assert!(synced.contains(&canon_hp));
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READONLY);
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS);
+
+        // Write fault on GPU-owned slice 1 MUST invoke `GPU_READBACK_HANDLER`.
+        assert!(handle_access_violation_lockfree(alias_va + 4096 + 0x20, true));
+        assert_eq!(
+            TEST_RB_CALLS.load(Ordering::Acquire),
+            1,
+            "write fault on GPU-owned slice 1 MUST trigger GPU readback"
+        );
+
+        // Re-arm GPU-dirty on slice 1 only and verify `begin_kernel_write_target` on slice 1
+        // invokes GPU readback cleanly instead of hitting slice 0's fast path.
+        arm_gpu_dirty_noaccess_for_pages(&[(canon_hp, 0x0002)]);
+        let guard = begin_kernel_write_target(alias_va + 4096, 4096);
+        assert_eq!(
+            TEST_RB_CALLS.load(Ordering::Acquire),
+            2,
+            "begin_kernel_write_target on slice 1 must resolve GPU-dirty slice 1 via readback"
+        );
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_READWRITE);
+        guard.finish(4096);
+
+        drop(_rb_guard);
+        unregister_section_view(alias_va, GUEST_PAGE_SIZE as usize);
+        unregister_pool(pool_id);
+        free_test_64k_page(alias_va);
+        free_test_64k_page(cpu_view);
+    }
+
+    /// M7-V2.5c audit: `disarm_gpu_noaccess_after_host_overwrite` on a partially GPU-dirty pool
+    /// page with pending CPU writes (`tier3_dirty == true`) must preserve `tier3_dirty` so Phase 2
+    /// still uploads the CPU-written slices.
+    #[cfg(windows)]
+    #[test]
+    fn disarm_gpu_noaccess_after_host_overwrite_preserves_tier3_dirty() {
+        let pool_id = 0x7001_0004u64;
+        let cpu_view = alloc_test_64k_page();
+        let alias_va = alloc_test_64k_page();
+        let canon_hp = (cpu_view as u64) >> GUEST_PAGE_SHIFT;
+
+        let _tracker = register_pool(pool_id, cpu_view, 1);
+        register_section_view(alias_va, GUEST_PAGE_SIZE as usize, pool_id, 0);
+        arm_tier3_for_canonical_pages(&[canon_hp], |_| true);
+        // Fault CPU slice 0 -> dirty, then arm partial GPU slice 1.
+        assert!(handle_access_violation_lockfree(alias_va, true));
+        arm_gpu_dirty_noaccess_for_pages(&[(canon_hp, 0x0002)]);
+
+        // Partial host overwrite clears GPU-dirty slice 1 -> disarms `PROT_MODE_GPU_NOACCESS`.
+        disarm_gpu_noaccess_after_host_overwrite(canon_hp);
+
+        let mut synced = Vec::new();
+        let _ = sync_tier3_and_rearm(300, |hp| {
+            synced.push(hp);
+            true
+        });
+        assert!(
+            synced.contains(&canon_hp),
+            "disarm_gpu_noaccess_after_host_overwrite must preserve pending tier3_dirty CPU writes"
+        );
+
+        unregister_section_view(alias_va, GUEST_PAGE_SIZE as usize);
+        unregister_pool(pool_id);
+        free_test_64k_page(alias_va);
+        free_test_64k_page(cpu_view);
+    }
+
+    /// M7-V2.5c: repeated CPU-slice faults on a partially `PROT_MODE_GPU_NOACCESS` active slot
+    /// auto-demote into `tier3_hot_slots` while preserving `PAGE_NOACCESS` on GPU slices and
+    /// unprotecting `!gpu_noaccess_4k_mask` to `PAGE_READWRITE` for zero-fault Phase 1 hashing.
+    #[cfg(windows)]
+    #[test]
+    fn partial_gpu_noaccess_hot_writer_demotes_preserving_gpu_slices() {
+        if !hamlet_vk::vram_mirror::m7_v25_opt_enabled() {
+            return;
+        }
+        let pool_id = 0x7001_0005u64;
+        let cpu_view = alloc_test_64k_page();
+        let alias_va = alloc_test_64k_page();
+        let canon_hp = (cpu_view as u64) >> GUEST_PAGE_SHIFT;
+
+        let _tracker = register_pool(pool_id, cpu_view, 1);
+        register_section_view(alias_va, GUEST_PAGE_SIZE as usize, pool_id, 0);
+        arm_tier3_for_canonical_pages(&[canon_hp], |_| true);
+        arm_gpu_dirty_noaccess_for_pages(&[(canon_hp, 0x0002)]);
+
+        for f in 400u64..(400 + TIER3_HOT_WRITER_STREAK_LIMIT as u64 + 1) {
+            assert!(handle_access_violation_lockfree(alias_va + 0x20, true));
+            let mut synced = Vec::new();
+            let _ = sync_tier3_and_rearm(f, |hp| {
+                synced.push(hp);
+                true
+            });
+            assert!(synced.contains(&canon_hp), "frame {f} must sync CPU slices");
+            assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS, "GPU slice 1 must stay PAGE_NOACCESS");
+        }
+
+        assert!(is_tier3_hot_writer_demoted(canon_hp));
+        assert_eq!(slice_base_prot(alias_va, 0), PAGE_READWRITE, "CPU slice 0 must be RW after hot demotion");
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS, "GPU slice 1 must stay PAGE_NOACCESS after hot demotion");
+        assert_eq!(slice_base_prot(alias_va, 2), PAGE_READWRITE, "CPU slice 2 must be RW after hot demotion");
+
+        // Mutate `cpu_view` directly and verify Phase 1 hashes & syncs the hot partial GPU-dirty slot.
+        // SAFETY: `cpu_view` is our test's 64 KiB RW allocation.
+        unsafe { std::ptr::write_volatile(cpu_view as *mut u32, 0x1357_2468) };
+        let mut synced = Vec::new();
+        let _ = sync_tier3_and_rearm(410, |hp| {
+            synced.push(hp);
+            true
+        });
+        assert!(synced.contains(&canon_hp), "Phase 1 must sync hot partial GPU-dirty slot on CPU-slice change");
+        assert_eq!(slice_base_prot(alias_va, 1), PAGE_NOACCESS);
+
+        unregister_section_view(alias_va, GUEST_PAGE_SIZE as usize);
+        unregister_pool(pool_id);
+        free_test_64k_page(alias_va);
+        free_test_64k_page(cpu_view);
     }
 }

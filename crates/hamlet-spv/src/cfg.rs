@@ -63,15 +63,9 @@ pub struct Structure {
     pub max_depth: usize,
 }
 
+/// Branch target first, then the fall-through (the order the region tree is built in).
 fn successors(b: &BasicBlock, n: usize) -> Vec<usize> {
-    let mut s = Vec::with_capacity(2);
-    for t in [b.branch_target, b.fallthrough].into_iter().flatten() {
-        let t = t as usize;
-        if t < n && !s.contains(&t) {
-            s.push(t);
-        }
-    }
-    s
+    b.successors(n).rev().collect()
 }
 
 /// Classify `blocks` and build the region tree.

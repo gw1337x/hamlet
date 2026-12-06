@@ -793,6 +793,241 @@ pub fn kernel_ngg_triangle(k: NggTriangle) -> Vec<u32> {
     a.finish()
 }
 
+/// Shape of [`kernel_ngg_parity`] (M7-V3 Direct Mesh Export parity cases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NggParity {
+    /// Guest wave 0 sends `GS_ALLOC_REQ` straight after its own barrier, from a pure SALU `m0`
+    /// prefix (the title's shape, hoisted by spec A1). Otherwise it sends under a wave-id branch
+    /// after a common barrier (no hoist).
+    pub hoisted_alloc: bool,
+    /// Extra common barriers between the allocation phase and the exports.
+    pub extra_barriers: u8,
+    /// `GS_ALLOC_REQ` counts (12-bit fields; values above 128 are not counts).
+    pub verts: u32,
+    pub prims: u32,
+    /// Threads `tid < vert_lanes` export a vertex, `tid < prim_lanes` a triangle.
+    pub vert_lanes: u32,
+    pub prim_lanes: u32,
+    /// `pos0` exports `w` (`en = 0xF`); otherwise `en = 0x7` and `w` is implied 1.0.
+    pub pos_w: bool,
+    /// `pos1` exports one clip distance `(tid & 3) - 0.5`.
+    pub clip: bool,
+    /// `pos1` exports the misc vector instead (`en = 0xC`: layer `0x800`, viewport `0x10`,
+    /// both 0 after masking).
+    pub misc: bool,
+    /// With `misc`: layer `0x800 | (tid & 3)` and viewport `0x10 | ((tid >> 2) & 3)`, so after
+    /// masking triangle `tid` (provoking vertex `tid`) gets layer `tid & 3` and viewport
+    /// `(tid >> 2) & 3`.
+    pub misc_nonzero: bool,
+    /// `param0..`: `(tid / 128, 0.5, p / 4, tid / 128)`.
+    pub params: u8,
+    /// `param0` exports only `x, y` (`en = 0x3`).
+    pub partial_en: bool,
+    /// One more parameter exported `compr` (two packed `f16` pairs).
+    pub compr_param: bool,
+    /// Every wave ends before the first barrier when user SGPR `s17` is non-zero.
+    pub end_if_s17: bool,
+    /// How the hoisted (`hoisted_alloc`) `GS_ALLOC_REQ` forms `m0`.
+    pub alloc_prefix: AllocPrefix,
+    /// Bit `w`: wave `w` ends straight after the allocation phase, before any export.
+    pub end_after_alloc_waves: u8,
+}
+
+/// `m0` for the hoisted `GS_ALLOC_REQ` of [`kernel_ngg_parity`]; each form yields
+/// `prims << 12 | verts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocPrefix {
+    /// `s_mov s8, prims; s_lshl s8, s8, 12; s_or m0, s8, verts`.
+    Literal,
+    /// The title's shape: `s_lshl s8, s21, 12; s_or m0, s8, s10` from `s21` / `s10` set before
+    /// the first barrier (`s10` from user SGPR `s17`, zero unless `end_if_s17`).
+    LiveSgprs,
+    /// Every op the A1 prefix accepts, over registers set before the first barrier and in the
+    /// prefix itself: `s_movk` (negative), `s_not`, `s_add/sub_{u,i}32`, `s_mul`, `s_ashr`,
+    /// `s_lshr`, `s_xor`, `s_and`, `s_cmp`, `s_mov`, `s_lshl`, `s_or`.
+    Arith,
+    /// `m0` written before the wave's barrier, empty prefix.
+    M0BeforeBarrier,
+}
+
+impl Default for NggParity {
+    fn default() -> Self {
+        Self {
+            hoisted_alloc: true,
+            extra_barriers: 0,
+            verts: 128,
+            prims: 112,
+            vert_lanes: 128,
+            prim_lanes: 128,
+            pos_w: true,
+            clip: false,
+            misc: false,
+            misc_nonzero: false,
+            params: 1,
+            partial_en: false,
+            compr_param: false,
+            end_if_s17: false,
+            alloc_prefix: AllocPrefix::Literal,
+            end_after_alloc_waves: 0,
+        }
+    }
+}
+
+/// An RDNA 2 NGG primitive shader for staged-vs-direct mesh export parity: 2 x wave64, a
+/// `16 x 8` vertex grid over the viewport (vertex `tid` at `x = (tid & 15) * 2/15 - 1`,
+/// `y = (tid >> 4) * 2/7 - 1`, `z = 0.5`), triangle `tid` = `(tid, tid + 1, tid + 16)` (the
+/// last ones clamp to `verts - 1`), culled when `tid & 7 == 7`, with the options of
+/// [`NggParity`].
+pub fn kernel_ngg_parity(k: NggParity) -> Vec<u32> {
+    use crate::{ExpTarget, Inst, SoppHintOp};
+    let mut a = RdnaAssembler::new();
+    let f = |v: f32| Operand::Literal(v.to_bits());
+    let exp = |target, en, vsrc, compr| Inst::Exp { target, en, vsrc, compr, done: false, vm: false };
+    let send_alloc = |a: &mut RdnaAssembler| a.inst(Inst::SoppHint { op: SoppHintOp::SendMsg, simm16: 9 });
+    // s11 = wave id, v1 = thread id in the group.
+    a.sop2(ScalarAlu2Op::BfeU32, ScalarDst::Sgpr(11), Operand::Sgpr(3), Operand::Literal(0x40018));
+    a.vop3(VectorAlu3Op::MbcntLoU32B32, 1, Operand::InlineInt(-1), Operand::InlineInt(0), Operand::InlineInt(0));
+    a.vop3(VectorAlu3Op::MbcntHiU32B32, 1, Operand::InlineInt(-1), Operand::Vgpr(1), Operand::InlineInt(0));
+    a.sop2(ScalarAlu2Op::LshlB32, ScalarDst::Sgpr(12), Operand::Sgpr(11), Operand::InlineInt(6));
+    a.vop2(VectorAlu2Op::AddNcU32, 1, Operand::Sgpr(12), 1);
+    if k.end_if_s17 {
+        a.sopc(CmpOp::Lg, false, Operand::Sgpr(17), Operand::InlineInt(0));
+        a.s_branch(BranchCond::Scc1, "end");
+    }
+    // Counts held across the barriers for the live-register prefixes.
+    a.sop1(ScalarAlu1Op::MovB32, ScalarDst::Sgpr(21), Operand::Literal(k.prims));
+    a.sop2(ScalarAlu2Op::AddU32, ScalarDst::Sgpr(10), Operand::Sgpr(17), Operand::Literal(k.verts));
+    a.s_barrier();
+    a.sopc(CmpOp::Eq, false, Operand::Sgpr(11), Operand::InlineInt(0));
+    if k.hoisted_alloc {
+        a.s_branch(BranchCond::Scc0, "other");
+        if k.alloc_prefix == AllocPrefix::M0BeforeBarrier {
+            a.sop1(ScalarAlu1Op::MovB32, ScalarDst::M0, Operand::Literal(k.prims << 12 | k.verts));
+        }
+        a.s_barrier();
+        let s2 = |a: &mut RdnaAssembler, op, d: u8, x, y| a.sop2(op, ScalarDst::Sgpr(d), x, y);
+        let (sg, lit) = (Operand::Sgpr, Operand::Literal);
+        match k.alloc_prefix {
+            AllocPrefix::Literal => {
+                a.sop1(ScalarAlu1Op::MovB32, ScalarDst::Sgpr(8), lit(k.prims));
+                s2(&mut a, ScalarAlu2Op::LshlB32, 8, sg(8), Operand::InlineInt(12));
+                a.sop2(ScalarAlu2Op::OrB32, ScalarDst::M0, sg(8), lit(k.verts));
+            }
+            AllocPrefix::LiveSgprs => {
+                s2(&mut a, ScalarAlu2Op::LshlB32, 8, sg(21), Operand::InlineInt(12));
+                a.sop2(ScalarAlu2Op::OrB32, ScalarDst::M0, sg(8), sg(10));
+            }
+            AllocPrefix::Arith => {
+                // s8 = prims << 12: ~(-7) = 6; 6 + prims - 6 = prims; (prims * -4096) * -1.
+                a.sopk_mov_i32(ScalarDst::Sgpr(8), -7);
+                a.sop1(ScalarAlu1Op::NotB32, ScalarDst::Sgpr(8), sg(8));
+                s2(&mut a, ScalarAlu2Op::AddI32, 9, sg(21), sg(8));
+                s2(&mut a, ScalarAlu2Op::SubU32, 9, sg(9), Operand::InlineInt(6));
+                s2(&mut a, ScalarAlu2Op::MulI32, 9, sg(9), lit(0xFFFF_F000));
+                s2(&mut a, ScalarAlu2Op::SubI32, 9, Operand::InlineInt(0), sg(9));
+                // s12 = verts: ((verts << 8 as negative) >> 8 arithmetic), xor-masked twice.
+                s2(&mut a, ScalarAlu2Op::LshlB32, 12, sg(10), Operand::InlineInt(8));
+                s2(&mut a, ScalarAlu2Op::OrB32, 12, sg(12), lit(0x8000_0000));
+                s2(&mut a, ScalarAlu2Op::AshrI32, 12, sg(12), Operand::InlineInt(8));
+                s2(&mut a, ScalarAlu2Op::XorB32, 12, sg(12), lit(0x5A5A_5A5A));
+                s2(&mut a, ScalarAlu2Op::XorB32, 12, sg(12), lit(0x5A5A_5A5A));
+                s2(&mut a, ScalarAlu2Op::AndB32, 12, sg(12), lit(0x007F_FFFF));
+                s2(&mut a, ScalarAlu2Op::LshrB32, 13, lit(0x0001_0000), Operand::InlineInt(16));
+                s2(&mut a, ScalarAlu2Op::AddU32, 12, sg(12), sg(13));
+                s2(&mut a, ScalarAlu2Op::SubU32, 12, sg(12), Operand::InlineInt(1));
+                a.sopc(CmpOp::Eq, false, sg(12), Operand::InlineInt(0));
+                a.sop1(ScalarAlu1Op::MovB32, ScalarDst::Sgpr(13), sg(12));
+                a.sop2(ScalarAlu2Op::OrB32, ScalarDst::M0, sg(9), sg(13));
+            }
+            AllocPrefix::M0BeforeBarrier => {}
+        }
+        send_alloc(&mut a);
+        a.s_branch(BranchCond::Always, "join");
+        a.label("other");
+        a.s_barrier();
+        a.label("join");
+    } else {
+        a.s_branch(BranchCond::Scc0, "w1");
+        a.sop1(ScalarAlu1Op::MovB32, ScalarDst::M0, Operand::Literal(k.prims << 12 | k.verts));
+        send_alloc(&mut a);
+        a.label("w1");
+        a.s_barrier();
+    }
+    for _ in 0..k.extra_barriers {
+        a.s_barrier();
+    }
+    if k.end_after_alloc_waves != 0 {
+        a.sop2(ScalarAlu2Op::LshrB32, ScalarDst::Sgpr(13), Operand::Literal(k.end_after_alloc_waves.into()), Operand::Sgpr(11));
+        a.sop2(ScalarAlu2Op::AndB32, ScalarDst::Sgpr(13), Operand::Sgpr(13), Operand::InlineInt(1));
+        a.sopc(CmpOp::Lg, false, Operand::Sgpr(13), Operand::InlineInt(0));
+        a.s_branch(BranchCond::Scc1, "end");
+    }
+    // Vertex exports from `tid < vert_lanes`.
+    a.vopc(CmpOp::Gt, false, false, Operand::Literal(k.vert_lanes), 1);
+    a.sop1(ScalarAlu1Op::AndSaveExecB64, ScalarDst::Sgpr(30), Operand::VccLo);
+    a.vop2(VectorAlu2Op::AndB32, 2, Operand::InlineInt(15), 1);
+    a.vop1(VectorAlu1Op::CvtF32U32, 2, Operand::Vgpr(2));
+    a.vop2(VectorAlu2Op::MulF32, 2, f(2.0 / 15.0), 2);
+    a.vop2(VectorAlu2Op::AddF32, 2, f(-1.0), 2);
+    a.vop2(VectorAlu2Op::LshrrevB32, 3, Operand::InlineInt(4), 1);
+    a.vop1(VectorAlu1Op::CvtF32U32, 3, Operand::Vgpr(3));
+    a.vop2(VectorAlu2Op::MulF32, 3, f(2.0 / 7.0), 3);
+    a.vop2(VectorAlu2Op::AddF32, 3, f(-1.0), 3);
+    a.vop1(VectorAlu1Op::MovB32, 4, f(0.5));
+    a.vop1(VectorAlu1Op::MovB32, 7, f(1.0));
+    a.inst(exp(ExpTarget::Pos(0), if k.pos_w { 0xF } else { 0x7 }, [2, 3, 4, 7], false));
+    if k.clip {
+        a.vop2(VectorAlu2Op::AndB32, 12, Operand::InlineInt(3), 1);
+        a.vop1(VectorAlu1Op::CvtF32U32, 12, Operand::Vgpr(12));
+        a.vop2(VectorAlu2Op::AddF32, 12, f(-0.5), 12);
+        a.inst(exp(ExpTarget::Pos(1), 0x1, [12, 0, 0, 0], false));
+    } else if k.misc && k.misc_nonzero {
+        a.vop2(VectorAlu2Op::AndB32, 12, Operand::InlineInt(3), 1);
+        a.vop2(VectorAlu2Op::OrB32, 12, Operand::Literal(0x800), 12);
+        a.vop2(VectorAlu2Op::LshrrevB32, 13, Operand::InlineInt(2), 1);
+        a.vop2(VectorAlu2Op::AndB32, 13, Operand::InlineInt(3), 13);
+        a.vop2(VectorAlu2Op::OrB32, 13, Operand::Literal(0x10), 13);
+        a.inst(exp(ExpTarget::Pos(1), 0xC, [0, 0, 12, 13], false));
+    } else if k.misc {
+        a.vop1(VectorAlu1Op::MovB32, 12, Operand::Literal(0x800));
+        a.vop1(VectorAlu1Op::MovB32, 13, Operand::Literal(0x10));
+        a.inst(exp(ExpTarget::Pos(1), 0xC, [0, 0, 12, 13], false));
+    }
+    a.vop1(VectorAlu1Op::CvtF32U32, 8, Operand::Vgpr(1));
+    a.vop2(VectorAlu2Op::MulF32, 8, f(1.0 / 128.0), 8);
+    a.vop1(VectorAlu1Op::MovB32, 9, f(0.5));
+    for p in 0..k.params {
+        a.vop1(VectorAlu1Op::MovB32, 10, f(p as f32 * 0.25));
+        let en = if p == 0 && k.partial_en { 0x3 } else { 0xF };
+        a.inst(exp(ExpTarget::Param(p), en, [8, 9, 10, 8], false));
+    }
+    if k.compr_param {
+        a.vop1(VectorAlu1Op::MovB32, 14, Operand::Literal(0x3C00_3800));
+        a.vop1(VectorAlu1Op::MovB32, 15, Operand::Literal(0x3400_3000));
+        a.inst(exp(ExpTarget::Param(k.params), 0xF, [14, 15, 0, 0], true));
+    }
+    a.sop1(ScalarAlu1Op::MovB64, ScalarDst::ExecLo, Operand::Sgpr(30));
+    // Triangle exports from `tid < prim_lanes`.
+    a.vopc(CmpOp::Gt, false, false, Operand::Literal(k.prim_lanes), 1);
+    a.sop1(ScalarAlu1Op::AndSaveExecB64, ScalarDst::Sgpr(30), Operand::VccLo);
+    a.vop2(VectorAlu2Op::AddNcU32, 15, Operand::InlineInt(1), 1);
+    a.vop2(VectorAlu2Op::LshlrevB32, 15, Operand::InlineInt(10), 15);
+    a.vop2(VectorAlu2Op::AddNcU32, 16, Operand::InlineInt(16), 1);
+    a.vop2(VectorAlu2Op::LshlrevB32, 16, Operand::InlineInt(20), 16);
+    a.vop2(VectorAlu2Op::OrB32, 11, Operand::Vgpr(15), 1);
+    a.vop2(VectorAlu2Op::OrB32, 11, Operand::Vgpr(16), 11);
+    a.vop2(VectorAlu2Op::AndB32, 17, Operand::InlineInt(7), 1);
+    a.vopc(CmpOp::Eq, false, false, Operand::InlineInt(7), 17);
+    a.vop1(VectorAlu1Op::MovB32, 18, Operand::Literal(0x8000_0000));
+    a.vop2(VectorAlu2Op::CndmaskB32, 18, Operand::InlineInt(0), 18);
+    a.vop2(VectorAlu2Op::OrB32, 11, Operand::Vgpr(18), 11);
+    a.inst(Inst::Exp { target: ExpTarget::Prim, en: 0x1, vsrc: [11, 0, 0, 0], compr: false, done: true, vm: false });
+    a.sop1(ScalarAlu1Op::MovB64, ScalarDst::ExecLo, Operand::Sgpr(30));
+    a.label("end");
+    a.s_endpgm();
+    a.finish()
+}
+
 /// Pixel shader for [`kernel_ngg_triangle`]: `mrt0 = attr0` read flat (`v_interp_mov_f32 p0`).
 pub fn kernel_flat_param_ps() -> Vec<u32> {
     use crate::{ExpTarget, Inst, InterpOp};

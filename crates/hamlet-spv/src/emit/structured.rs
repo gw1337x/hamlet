@@ -74,7 +74,7 @@ impl SpvBuilder {
             && !self.quad_mode
             && self.opts.probe.is_none()
         {
-            compute_exec_full_entry(ir, self.wave32, &self.lifted_bvh64_by_block)
+            compute_exec_full_entry(ir, self.geom.guest_wave32(), &self.lifted_bvh64_by_block)
         } else {
             vec![ExecFullState::bottom(); ir.blocks.len()]
         };
@@ -88,7 +88,7 @@ impl SpvBuilder {
                 } else {
                     0
                 };
-                let (live_sgpr, _) = stage::compute_live_sgprs(ir, self.wave32, mesh_exit_sgpr);
+                let (live_sgpr, _) = stage::compute_live_sgprs(ir, self.geom.guest_wave32(), mesh_exit_sgpr);
                 let mut shadow_mask = [0u64; 4];
                 for &(v, _) in self.spill_shadows.keys() {
                     shadow_mask[(v >> 6) as usize] |= 1u64 << (v & 63);
@@ -97,7 +97,7 @@ impl SpvBuilder {
                     let mut lv = compute_live_vgprs(
                         ir,
                         &exec_full_entry,
-                        self.wave32,
+                        self.geom.guest_wave32(),
                         self.exec_always_active,
                     );
                     if shadow_mask != [0; 4] {
@@ -156,12 +156,21 @@ impl SpvBuilder {
                 if p + 1 < phases.len() {
                     self.body
                         .push(inst(OP_CONTROL_BARRIER, &[c_wg, c_wg, c_sem_bar]));
+                    // Direct Mesh Export: outputs are set right after the barrier that ends
+                    // phase `k` (`emit/mesh.rs`).
+                    if self.direct_mesh_alloc_phase() == Some(p as u32) {
+                        self.emit_direct_mesh_setup();
+                    }
                 }
             }
             // Final workgroup-uniform barrier before `emit_mesh_epilogue` so `var_alloc`
             // (`GS_ALLOC_REQ`) and `wg_layer`/`wg_viewport` writes are visible across waves.
             self.body
                 .push(inst(OP_CONTROL_BARRIER, &[c_wg, c_wg, c_sem_bar]));
+            // No barrier ends phase `k` inside the chain: set the outputs after the final one.
+            if self.direct_mesh_alloc_phase().is_some_and(|k| k as usize + 1 >= phases.len()) {
+                self.emit_direct_mesh_setup();
+            }
         } else {
             let uncond_first = (!mesh
                 && self.fast_codegen
@@ -192,6 +201,7 @@ impl SpvBuilder {
                 let done = self.op2(OP_LOGICAL_OR, self.ty_bool, pc_done, timed_out);
                 let not_done = self.op1(OP_LOGICAL_NOT, self.ty_bool, done);
                 let leave = self.emit_phase_vote(not_done);
+                self.emit_direct_mesh_setup_after_vote(leave);
                 let lbl_stay = self.id();
                 self.body.push(inst(OP_SELECTION_MERGE, &[lbl_stay, 0]));
                 self.body.push(inst(
@@ -422,7 +432,7 @@ impl SpvBuilder {
         let mut written = [false; 106];
         for &b in &blocks {
             for d in &ir.blocks[b as usize].insts {
-                mark_written_sgprs(&mut written, &d.op, self.wave32);
+                mark_written_sgprs(&mut written, &d.op, self.geom.guest_wave32());
             }
         }
         let mut smem_counts: BTreeMap<(bool, u8), usize> = BTreeMap::new();

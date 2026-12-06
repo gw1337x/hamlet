@@ -23,7 +23,7 @@
 //! The cache file is saved every minute and at the end, so an interrupted warm-up keeps what
 //! it built.
 
-use crate::gpu::{self, ComputeRegs};
+use crate::gpu::{self, ComputeRegs, ComputeSpirv, ProgramSpirv};
 use crate::recipes::{self, ComputeRecipe, GraphicsRecipe, PipelineRecipes, Variant};
 use crate::spirv_disk;
 use anyhow::{Context, Result, bail};
@@ -254,14 +254,15 @@ struct Totals {
 }
 
 /// Resolve the effective compute recipe (applying single-width EXEC code signature override
-/// if the shader code disagrees with the recorded packet flag) and return its SPIR-V.
+/// if the shader code disagrees with the recorded packet flag) and return its SPIR-V and
+/// subgroup size.
 fn compute_spirv(
     c: &ComputeRecipe,
     code: &CodeIndex,
     t: &Totals,
     sparse_va: bool,
     pack_id: u64,
-) -> Result<(ComputeRecipe, Vec<u32>), String> {
+) -> Result<(ComputeRecipe, ComputeSpirv), String> {
     let mut eff = *c;
     let mut loaded_cs: Option<Vec<u8>> = None;
     if let Some(cs) = code.read(c.cs_hash) {
@@ -283,14 +284,12 @@ fn compute_spirv(
     let hit = if probed { None } else { spirv_disk::lookup_for_compiler_id(pack_id, &key) };
     if let Some(e) = hit {
         t.from_pack.fetch_add(1, Ordering::Relaxed);
-        return e
-            .and_then(|mut m| m.pop().ok_or_else(|| "empty pack record".to_string()))
-            .map(|w| (eff, w));
+        return e.and_then(spirv_disk::Record::into_compute).map(|c| (eff, c));
     }
     let cs = loaded_cs.ok_or_else(|| "code not found".to_string())?;
     let regs: ComputeRegs = eff.regs();
     let t0 = Instant::now();
-    let r = crate::native_compile::compile_native_compute_with_sparse(
+    let r = crate::native_compile::compile_native_compute_spirv(
         &cs,
         &regs,
         (eff.code_va != 0).then_some(eff.code_va),
@@ -299,9 +298,9 @@ fn compute_spirv(
     t.compile_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     t.compiled.fetch_add(1, Ordering::Relaxed);
     if !probed {
-        spirv_disk::store_for_compiler_id(pack_id, key, &r.as_ref().map(|w| vec![w.clone()]).map_err(|e| e.clone()));
+        spirv_disk::store_for_compiler_id(pack_id, key, &r.as_ref().map(spirv_disk::Record::of_compute).map_err(|e| e.clone()));
     }
-    r.map(|w| (eff, w))
+    r.map(|c| (eff, c))
 }
 
 /// SPIR-V pair of a graphics / mesh program, like [`compute_spirv`].
@@ -311,22 +310,19 @@ fn graphics_spirv(
     t: &Totals,
     sparse_va: bool,
     pack_id: u64,
-) -> Result<(Vec<u32>, Vec<u32>), String> {
+) -> Result<ProgramSpirv, String> {
     let key = graphics_disk_key(g);
     let probed = crate::native_compile::is_probe_hash(g.vs_hash) || crate::native_compile::is_probe_hash(g.ps_hash);
     let hit = if probed { None } else { spirv_disk::lookup_for_compiler_id(pack_id, &key) };
     if let Some(e) = hit {
         t.from_pack.fetch_add(1, Ordering::Relaxed);
-        return e.and_then(|mut m| match (m.len(), m.pop(), m.pop()) {
-            (2, Some(ps), Some(vs)) => Ok((vs, ps)),
-            _ => Err("malformed pack record".to_string()),
-        });
+        return e.and_then(spirv_disk::Record::into_program);
     }
     let vs = code.read(g.vs_hash).ok_or_else(|| "VS code not found".to_string())?;
     let ps = if g.ps_hash == 0 { Vec::new() } else { code.read(g.ps_hash).ok_or_else(|| "PS code not found".to_string())? };
     let va = |v: u64| (v != 0).then_some(v);
     let t0 = Instant::now();
-    let r = gpu::compile_program_with_sparse(
+    let r = gpu::compile_program_spirv(
         &vs,
         &ps,
         g.mesh,
@@ -342,7 +338,7 @@ fn graphics_spirv(
     t.compile_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     t.compiled.fetch_add(1, Ordering::Relaxed);
     if !probed {
-        spirv_disk::store_for_compiler_id(pack_id, key, &r.as_ref().map(|p| vec![p.0.clone(), p.1.clone()]).map_err(|e| e.clone()));
+        spirv_disk::store_for_compiler_id(pack_id, key, &r.as_ref().map(spirv_disk::Record::of_program).map_err(|e| e.clone()));
     }
     r
 }
@@ -524,8 +520,10 @@ pub fn run(opts: &WarmOptions) -> Result<WarmReport> {
     // Synchronize compiler sparse VA mode across ALL `hamlet-warm-*` worker threads and
     // `spirv_disk` BEFORE building/reading any SPIR-V packs or pipelines, using the exact same
     // canonical `VkContext::resolve_sparse_va_mode` predicate as `D3D12XRuntime` and `VkPageTable`.
-    let sparse_va = if let Some(ref w) = warmer {
-        w.sparse_va_active()
+    // The Wave32 Narrowing compute capability is snapshotted the same way (it feeds
+    // `codegen_variant()` bit 7, hence the pack id).
+    let (sparse_va, narrow_cap) = if let Some(ref w) = warmer {
+        (w.sparse_va_active(), w.compute_subgroup32_supported())
     } else {
         // Dry-run: query a lightweight headless `VkContext` so device sparse VA capability is
         // checked identically (falling back to `false` only if no Vulkan device is available).
@@ -537,14 +535,16 @@ pub fn run(opts: &WarmOptions) -> Result<WarmReport> {
             ..Default::default()
         })
         .ok()
-        .is_some_and(|vk| {
-            vk.resolve_sparse_va_mode(
+        .map_or((false, false), |vk| {
+            let sparse = vk.resolve_sparse_va_mode(
                 hamlet_vk::sparse_va_enabled(),
                 hamlet_vk::VramMirrorPool::env_enabled(),
-            )
+            );
+            (sparse, vk.caps.supports_required_subgroup32(hamlet_vk::ash::vk::ShaderStageFlags::COMPUTE))
         })
     };
     hamlet_spv::set_sparse_va_runtime_mode(Some(sparse_va));
+    crate::vk_bridge::sync_narrow_wave32_capability(narrow_cap);
     let pack_id = spirv_disk::compiler_id_for_variant(hamlet_spv::codegen_variant_for_sparse_va(sparse_va));
     let (mut jobs, job_stats) = build_jobs(&all, eds_on);
     if job_stats.eds_deduped > 0 {
@@ -626,7 +626,10 @@ pub fn run(opts: &WarmOptions) -> Result<WarmReport> {
                     // A compiler panic on one program must not end the warm-up.
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                         Job::Compute(c) => match compute_spirv(c, &code, &totals, sparse_va, pack_id) {
-                            Ok((eff, spirv)) => match warmer.build_labeled(WarmJob::Compute { spirv: &spirv, local_x: eff.threads[0], wave: if eff.wave32 { 32 } else { 64 } }, &job.label()) {
+                            Ok((eff, compiled)) => match warmer.build_labeled(
+                                WarmJob::Compute { spirv: &compiled.spirv, local_x: eff.threads[0], wave: compiled.subgroup_size },
+                                &job.label(),
+                            ) {
                                 Ok(tm) => {
                                     totals.built.fetch_add(1, Ordering::Relaxed);
                                     totals.module_us.fetch_add((tm.module_ms * 1e3) as u64, Ordering::Relaxed);
@@ -643,7 +646,7 @@ pub fn run(opts: &WarmOptions) -> Result<WarmReport> {
                             }
                         },
                         Job::Graphics(g, variants) => match graphics_spirv(g, &code, &totals, sparse_va, pack_id) {
-                            Ok((vs, fs)) => {
+                            Ok(ProgramSpirv { first: vs, pixel: fs, subgroup_size }) => {
                                 for v in variants {
                                     if g.mesh && !warmer.mesh_supported() {
                                         continue;
@@ -653,7 +656,7 @@ pub fn run(opts: &WarmOptions) -> Result<WarmReport> {
                                         vs: &vs,
                                         fs: &fs,
                                         state: g.state,
-                                        mesh: g.mesh,
+                                        first: crate::gpu::first_stage(g.mesh, subgroup_size),
                                         topology: hamlet_vk::ash::vk::PrimitiveTopology::from_raw(v.topology),
                                         rect_list: v.rect_list,
                                         pass: &pass,

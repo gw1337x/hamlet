@@ -33,6 +33,8 @@ pub mod warm;
 
 #[cfg(test)]
 mod m5_tests;
+#[cfg(test)]
+mod subgroup_size_tests;
 #[cfg(all(test, windows))]
 mod section_view_tests;
 
@@ -43,7 +45,7 @@ pub use vram_mirror::{
     AliasHostPagesResolver, CanonicalPageResolver, MirrorBacking, PageOwnerState, PhysicalPageKey,
     ReadbackTicket, VramMirrorConfig, VramMirrorPool, VramMirrorStats,
 };
-pub use pipeline::{BlendState, GraphicsState, StencilFace};
+pub use pipeline::{BlendState, FirstStage, GraphicsState, MeshStage, StencilFace};
 pub use host_mem::{HostMemoryImporter, RebarAlloc, RebarSlabDescriptor, RebarSlabPool};
 pub use compile_pool::{PipelineCompileMode, flush_all_disk_caches, set_default_compile_mode};
 pub use swapchain::{ComputePipelineCache, PipelineVariant, ShaderPipelineCache, SpirvPairReloader, VkPresenter};
@@ -313,6 +315,9 @@ pub struct DeviceCaps {
     pub has_pipeline_executable_properties: bool,
     /// `requiredSubgroupSizeStages` includes `FRAGMENT` with `[min, max]` containing 32.
     pub has_fragment_subgroup32: bool,
+    /// Of `MESH_EXT` and `COMPUTE`: the stages that can request `requiredSubgroupSize = 32`
+    /// ([`required_subgroup32_stages`]; query with [`DeviceCaps::supports_required_subgroup32`]).
+    pub required_subgroup32_stages: vk::ShaderStageFlags,
     /// Hardware sparse VA readiness (ADR 0002): `sparseBinding`, `sparseResidencyBuffer`,
     /// `sparseResidencyAliased`, `residencyNonResidentStrict`, `maxBufferSize >= 2 GiB`,
     /// `sparseAddressSpaceSize >= 64 GiB`, a `VK_QUEUE_SPARSE_BINDING_BIT` queue family, and
@@ -328,6 +333,35 @@ pub struct DeviceCaps {
     /// `memory_type_bits` reported by `vkGetBufferMemoryRequirements` on a `2 GiB` sparse chunk
     /// buffer (`0` when sparse VA pre-checks fail).
     pub sparse_buffer_memory_type_bits: u32,
+}
+
+impl DeviceCaps {
+    /// Whether `stage` (`MESH_EXT` or `COMPUTE`) can request `requiredSubgroupSize = 32`: the
+    /// device capability that gates Wave32 narrowing of that stage (M7-V3).
+    pub fn supports_required_subgroup32(&self, stage: vk::ShaderStageFlags) -> bool {
+        !stage.is_empty() && self.required_subgroup32_stages.contains(stage)
+    }
+}
+
+/// Of `MESH_EXT` and `COMPUTE`, the stages that can run with `requiredSubgroupSize = 32`:
+/// `subgroupSizeControl` is supported, the stage is in `requiredSubgroupSizeStages`, and 32 lies
+/// in `[minSubgroupSize, maxSubgroupSize]` (VK_EXT_subgroup_size_control / Vulkan 1.3).
+/// `MESH_EXT` also needs the mesh stage itself (`has_mesh_shader`).
+pub fn required_subgroup32_stages(
+    subgroup_size_control: bool,
+    required_stages: vk::ShaderStageFlags,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+    has_mesh_shader: bool,
+) -> vk::ShaderStageFlags {
+    if !subgroup_size_control || !(min_subgroup_size..=max_subgroup_size).contains(&32) {
+        return vk::ShaderStageFlags::empty();
+    }
+    let mut candidates = vk::ShaderStageFlags::COMPUTE;
+    if has_mesh_shader {
+        candidates |= vk::ShaderStageFlags::MESH_EXT;
+    }
+    required_stages & candidates
 }
 
 static SPARSE_VA_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
@@ -787,8 +821,9 @@ impl VkContext {
         let has_pipe_exec_ext = (config.enable_pipeline_executable_properties || pipe_stats_enabled())
             && has_dev_ext(ash::khr::pipeline_executable_properties::NAME);
         // Supported features, so optional ones are only enabled where the GPU reports them.
-        let (sup_core, sup12, sup_maintenance5, sup_mesh, sup_quad, sup_image_int64_atomics, sup_pipe_exec, sup_as_uab) = {
+        let (sup_core, sup12, sup_subgroup_size_control, sup_maintenance5, sup_mesh, sup_quad, sup_image_int64_atomics, sup_pipe_exec, sup_as_uab) = {
             let mut sup12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut sup13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut sup_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
             let mut sup_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut sup_qc = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
@@ -796,7 +831,7 @@ impl VkContext {
             let mut sup_i64_img = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
             let mut sup_pe = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
             let mut sup_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12);
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12).push_next(&mut sup13);
             if has_quad_control_ext {
                 f2 = f2.push_next(&mut sup_qc).push_next(&mut sup_mr);
             }
@@ -821,6 +856,7 @@ impl VkContext {
             (
                 core,
                 sup12,
+                sup13.subgroup_size_control == vk::TRUE,
                 sup_m5.maintenance5 == vk::TRUE,
                 sup_mesh.mesh_shader == vk::TRUE,
                 quad,
@@ -901,6 +937,21 @@ impl VkContext {
         eprintln!(
             "[hamlet-vk] fragment_wave32={has_frag_sub32} (HAMLET_PS_WAVE32!=0)"
         );
+        let required_subgroup32_stages = required_subgroup32_stages(
+            sup_subgroup_size_control,
+            vk13_props.required_subgroup_size_stages,
+            vk13_props.min_subgroup_size,
+            vk13_props.max_subgroup_size,
+            has_mesh_shader,
+        );
+        eprintln!(
+            "[hamlet-vk] required subgroup size 32: mesh={} compute={} (subgroupSizeControl={sup_subgroup_size_control}, requiredSubgroupSizeStages={:?}, minSubgroupSize={}, maxSubgroupSize={})",
+            required_subgroup32_stages.contains(vk::ShaderStageFlags::MESH_EXT),
+            required_subgroup32_stages.contains(vk::ShaderStageFlags::COMPUTE),
+            vk13_props.required_subgroup_size_stages,
+            vk13_props.min_subgroup_size,
+            vk13_props.max_subgroup_size,
+        );
         crate::pipeline::DEPTH_CLAMP.store(on(sup_core.depth_clamp), std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::DEPTH_BIAS_CLAMP.store(on(sup_core.depth_bias_clamp), std::sync::atomic::Ordering::Relaxed);
         crate::pipeline::DEPTH_BOUNDS.store(on(sup_core.depth_bounds), std::sync::atomic::Ordering::Relaxed);
@@ -964,6 +1015,7 @@ impl VkContext {
             has_occlusion_query_precise: on(sup_core.occlusion_query_precise),
             has_pipeline_executable_properties,
             has_fragment_subgroup32: has_frag_sub32,
+            required_subgroup32_stages,
             has_sparse_va: false,
             sparse_address_space_size,
             residency_non_resident_strict,

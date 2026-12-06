@@ -1,11 +1,15 @@
 //! On-disk cache of RDNA 2 -> SPIR-V compiles: `<cache root>\v1\spirv\<compiler id>.pack`.
 //!
-//! The file starts with a 64-byte header (magic `HMLTCACH`, format 1, kind 1, the
+//! The file starts with a 64-byte header (magic `HMLTCACH`, format 2, kind 1, the
 //! [`COMPILER_ID`] of this build) followed by append-only records:
 //!
 //! `body_len u32 | crc32(body) u32 | body`, body = `kind u32 | ok u32 | key [u64; 4] |`
-//! then for `ok = 1` `module count u32` and per module `word count u32, words`, for `ok = 0`
-//! the error text (known failures are not retried).
+//! then for `ok = 1` `subgroup size u32 | module count u32` and per module `word count u32,
+//! words`, for `ok = 0` the error text (known failures are not retried).
+//!
+//! Format 2 (M7-V3) added the subgroup size ([`Record::subgroup_size`]). A pack of another
+//! format starts over like one of another compiler build; [`scan_keys`] still lists the keys of
+//! format-1 packs (the key layout is unchanged) for `hamlet-cli warm --seed`.
 //!
 //! Keys: graphics `(vs hash, ps hash, vs code VA, ps code VA)`, compute `(cs hash,
 //! RSRC1 << 32 | RSRC2, thread counts, code VA)`; the code VA is 0 unless the code uses
@@ -18,13 +22,18 @@ use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(test))]
 use std::sync::{Mutex, OnceLock};
+
+use crate::native_compile::{ComputeSpirv, ProgramSpirv};
 
 /// Hash of the compiler sources (see `build.rs`).
 pub const COMPILER_ID: &str = env!("HAMLET_COMPILER_ID");
 
 const MAGIC: &[u8; 8] = b"HMLTCACH";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// Formats whose record prefix (`kind | ok | key`) [`scan_keys`] can list.
+const KEY_LISTABLE_FORMATS: [u32; 2] = [1, FORMAT];
 const KIND_SPIRV: u32 = 1;
 const HEADER: usize = 64;
 
@@ -34,7 +43,43 @@ pub const KIND_COMPUTE: u32 = 2;
 pub const KIND_MESH: u32 = 3;
 
 pub type Key = (u32, [u64; 4]);
-pub type Entry = Result<Vec<Vec<u32>>, String>;
+pub type Entry = Result<Record, String>;
+
+/// A successfully compiled program as stored in the pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// SPIR-V modules: one for compute, `[vertex or mesh, pixel (may be empty)]` for graphics.
+    pub modules: Vec<Vec<u32>>,
+    /// `requiredSubgroupSize` of the first module's pipeline stage
+    /// (`hamlet_spv::CompiledShader::subgroup_size`; 0 = don't care).
+    pub subgroup_size: u32,
+}
+
+impl Record {
+    /// The record of a compiled compute program.
+    pub fn of_compute(c: &ComputeSpirv) -> Self {
+        Self { modules: vec![c.spirv.clone()], subgroup_size: c.subgroup_size }
+    }
+
+    /// The record of a compiled graphics or NGG program.
+    pub fn of_program(p: &ProgramSpirv) -> Self {
+        Self { modules: vec![p.first.clone(), p.pixel.clone()], subgroup_size: p.subgroup_size }
+    }
+
+    /// The compute program of a [`KIND_COMPUTE`] record.
+    pub fn into_compute(mut self) -> Result<ComputeSpirv, String> {
+        let spirv = self.modules.pop().ok_or_else(|| "empty disk record".to_string())?;
+        Ok(ComputeSpirv { spirv, subgroup_size: self.subgroup_size })
+    }
+
+    /// The program of a [`KIND_GRAPHICS`] / [`KIND_MESH`] record (exactly two modules).
+    pub fn into_program(mut self) -> Result<ProgramSpirv, String> {
+        match (self.modules.len(), self.modules.pop(), self.modules.pop()) {
+            (2, Some(pixel), Some(first)) => Ok(ProgramSpirv { first, pixel, subgroup_size: self.subgroup_size }),
+            _ => Err("malformed disk record".to_string()),
+        }
+    }
+}
 
 /// [`COMPILER_ID`] mixed with an explicit `variant` from [`hamlet_spv::codegen_variant_for_sparse_va`].
 pub fn compiler_id_for_variant(variant: u64) -> u64 {
@@ -67,7 +112,8 @@ pub fn encode_record(key: &Key, entry: &Entry) -> Vec<u8> {
         body.extend_from_slice(&k.to_le_bytes());
     }
     match entry {
-        Ok(mods) => {
+        Ok(Record { modules: mods, subgroup_size }) => {
+            body.extend_from_slice(&subgroup_size.to_le_bytes());
             body.extend_from_slice(&(mods.len() as u32).to_le_bytes());
             for m in mods {
                 body.extend_from_slice(&(m.len() as u32).to_le_bytes());
@@ -95,6 +141,8 @@ fn decode_body(b: &[u8]) -> Option<(Key, Entry)> {
     }
     let mut o = 40;
     let entry = if ok == 1 {
+        let subgroup_size = u32_at(o)?;
+        o += 4;
         let n = u32_at(o)? as usize;
         o += 4;
         let mut mods = Vec::with_capacity(n.min(4));
@@ -105,7 +153,7 @@ fn decode_body(b: &[u8]) -> Option<(Key, Entry)> {
             mods.push(bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
             o += w * 4;
         }
-        Ok(mods)
+        Ok(Record { modules: mods, subgroup_size })
     } else {
         Err(String::from_utf8_lossy(&b[o..]).into_owned())
     };
@@ -135,15 +183,17 @@ pub fn scan(file: &[u8], id: u64) -> Option<(HashMap<Key, Entry>, usize)> {
 
 /// Walk the records of the pack at `path` without loading their bodies: `(key, ok, record
 /// offset, body length)` per record and the length of the well-formed prefix. The header's
-/// compiler id is not checked (`None` only when the file is not a pack), so the keys of a pack
-/// written by another compiler build can be listed (`hamlet-cli warm --seed`).
+/// compiler id is not checked and any format of [`KEY_LISTABLE_FORMATS`] is accepted (`None`
+/// only when the file is not such a pack), so the keys of a pack written by another compiler
+/// build or an older format can be listed (`hamlet-cli warm --seed`).
 pub fn scan_keys(path: &Path) -> Option<(Vec<(Key, bool, u64, u32)>, u64)> {
     use std::io::Read;
     let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let total = f.get_ref().metadata().ok()?.len();
     let mut head = [0u8; HEADER];
     f.read_exact(&mut head).ok()?;
-    if &head[..8] != MAGIC || head[8..12] != FORMAT.to_le_bytes() || head[12..16] != KIND_SPIRV.to_le_bytes() {
+    let format = u32::from_le_bytes(head[8..12].try_into().unwrap());
+    if &head[..8] != MAGIC || !KEY_LISTABLE_FORMATS.contains(&format) || head[12..16] != KIND_SPIRV.to_le_bytes() {
         return None;
     }
     let mut out = Vec::new();
@@ -292,14 +342,51 @@ impl SpirvDisk {
 /// Keying by explicit `id` ensures a concurrent runtime mode switch cannot read or write
 /// across `.pack` files while a shader compile is in flight.
 fn with_global_pack_for_id<R>(id: u64, f: impl FnOnce(&mut SpirvDisk) -> R) -> Option<R> {
-    static PACKS: OnceLock<Mutex<HashMap<u64, Option<SpirvDisk>>>> = OnceLock::new();
-    if cfg!(test) {
-        return None; // unit tests always compile
+    #[cfg(test)]
+    {
+        // Unit tests always compile, unless the test routed this thread to its own packs.
+        TEST_PACKS.with(|t| {
+            let mut t = t.borrow_mut();
+            let (dir, packs) = t.as_mut()?;
+            packs.entry(id).or_insert_with(|| SpirvDisk::open_with_id(dir, id)).as_mut().map(f)
+        })
     }
-    let dir = hamlet_vk::compile_pool::cache_dir()?;
-    let mut map = PACKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner());
-    let slot = map.entry(id).or_insert_with(|| SpirvDisk::open_with_id(&dir.join("spirv"), id));
-    slot.as_mut().map(f)
+    #[cfg(not(test))]
+    {
+        static PACKS: OnceLock<Mutex<HashMap<u64, Option<SpirvDisk>>>> = OnceLock::new();
+        let dir = hamlet_vk::compile_pool::cache_dir()?;
+        let mut map = PACKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner());
+        let slot = map.entry(id).or_insert_with(|| SpirvDisk::open_with_id(&dir.join("spirv"), id));
+        slot.as_mut().map(f)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`TestPackDir`]: the directory and the packs opened in it for this test thread.
+    static TEST_PACKS: std::cell::RefCell<Option<(PathBuf, HashMap<u64, Option<SpirvDisk>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: while alive, this thread's global-pack calls ([`lookup_for_compiler_id`],
+/// [`store_for_compiler_id`], ...) use packs in `dir`, so a test can exercise the compile caches'
+/// disk-hit paths.
+#[cfg(test)]
+pub(crate) struct TestPackDir;
+
+#[cfg(test)]
+impl TestPackDir {
+    pub(crate) fn set(dir: &Path) -> Self {
+        TEST_PACKS.with(|t| *t.borrow_mut() = Some((dir.to_path_buf(), HashMap::new())));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPackDir {
+    fn drop(&mut self) {
+        TEST_PACKS.with(|t| *t.borrow_mut() = None);
+    }
 }
 
 /// Look `key` up in the global pack matching explicit `id`.
@@ -351,7 +438,7 @@ mod tests {
         let id = 0x1234;
         let a: Key = (KIND_GRAPHICS, [1, 2, 0, 0]);
         let b: Key = (KIND_COMPUTE, [3, 4, 5, 6]);
-        let ea: Entry = Ok(vec![vec![0x0723_0203, 7, 8], vec![9]]);
+        let ea: Entry = Ok(Record { modules: vec![vec![0x0723_0203, 7, 8], vec![9]], subgroup_size: 0 });
         let eb: Entry = Err("CS: unimplemented".into());
         let mut file = header(id).to_vec();
         file.extend(encode_record(&a, &ea));
@@ -379,13 +466,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let k: Key = (KIND_COMPUTE, [9, 9, 9, 0]);
         let k2: Key = (KIND_MESH, [1, 2, 3, 4]);
-        let big: Entry = Ok(vec![(0..5000u32).collect(), vec![7]]);
+        let big: Entry = Ok(Record { modules: vec![(0..5000u32).collect(), vec![7]], subgroup_size: 64 });
+        let small = || Ok(Record { modules: vec![vec![1, 2, 3]], subgroup_size: 64 });
         {
             let mut d = SpirvDisk::open(&dir).unwrap();
             assert!(d.get(&k).is_none());
-            d.put(k, &Ok(vec![vec![1, 2, 3]]));
+            d.put(k, &small());
             // A record is readable right after it was appended, and appends still land at the end.
-            assert_eq!(d.get(&k), Some(Ok(vec![vec![1, 2, 3]])));
+            assert_eq!(d.get(&k), Some(small()));
             d.put(k2, &big);
             d.put(k2, &Err("ignored: already stored".into()));
             assert_eq!(d.get(&k2), Some(big.clone()));
@@ -393,7 +481,7 @@ mod tests {
         }
         let mut d = SpirvDisk::open(&dir).unwrap();
         assert_eq!((d.len(), d.contains(&k), d.contains(&k2)), (2, true, true));
-        assert_eq!(d.get(&k), Some(Ok(vec![vec![1, 2, 3]])));
+        assert_eq!(d.get(&k), Some(small()));
         assert_eq!(d.get(&k2), Some(big));
         // The key walk lists both records without their bodies.
         let (keys, valid) = scan_keys(d.path()).unwrap();
@@ -409,6 +497,66 @@ mod tests {
         let mut d = SpirvDisk::open(&dir).unwrap();
         assert_eq!((d.len(), d.contains(&k2)), (1, false));
         assert_eq!(d.get(&k), None, "CRC failure reads as a miss");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subgroup_size_survives_a_pack_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("hamlet-spirv-sg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cs: Key = (KIND_COMPUTE, [1, 0, 8 | 6 << 21 | 1 << 42, 0]);
+        let ms: Key = (KIND_MESH, [2, 3, 0, 0]);
+        let gfx: Key = (KIND_GRAPHICS, [4, 5, 0, 0]);
+        let cs_rec = Record { modules: vec![vec![0x0723_0203, 1]], subgroup_size: 32 };
+        let ms_rec = Record { modules: vec![vec![0x0723_0203, 2], vec![]], subgroup_size: 64 };
+        let gfx_rec = Record { modules: vec![vec![3], vec![4]], subgroup_size: 0 };
+        {
+            let mut d = SpirvDisk::open_with_id(&dir, 0x5157).unwrap();
+            d.put(cs, &Ok(cs_rec.clone()));
+            d.put(ms, &Ok(ms_rec.clone()));
+            d.put(gfx, &Ok(gfx_rec.clone()));
+        }
+        let mut d = SpirvDisk::open_with_id(&dir, 0x5157).unwrap();
+        assert_eq!(d.get(&cs), Some(Ok(cs_rec)));
+        assert_eq!(d.get(&ms), Some(Ok(ms_rec)));
+        assert_eq!(d.get(&gfx), Some(Ok(gfx_rec)));
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_format_1_pack_is_started_over_but_its_keys_stay_listable() {
+        let dir = std::env::temp_dir().join(format!("hamlet-spirv-v1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = 0x7777u64;
+        let path = dir.join(format!("{id:016x}.pack"));
+        // Format-1 header and one format-1 record (no subgroup size word).
+        let mut h = header(id);
+        h[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let mut body = Vec::new();
+        for w in [KIND_COMPUTE, 1] {
+            body.extend_from_slice(&w.to_le_bytes());
+        }
+        for k in [9u64, 8, 7, 0] {
+            body.extend_from_slice(&k.to_le_bytes());
+        }
+        for w in [1u32, 2, 0x0723_0203, 5] {
+            body.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut file = h.to_vec();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&hamlet_vk::compile_pool::crc32(&body).to_le_bytes());
+        file.extend_from_slice(&body);
+        std::fs::write(&path, &file).unwrap();
+        // `warm --seed` lists the keys of older packs.
+        let (keys, _) = scan_keys(&path).expect("format-1 keys listable");
+        assert_eq!(keys.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), vec![((KIND_COMPUTE, [9, 8, 7, 0]), true)]);
+        // Its records are never decoded as format 2: the pack starts over.
+        assert!(scan(&file, id).is_none());
+        let d = SpirvDisk::open_with_id(&dir, id).unwrap();
+        assert!(d.is_empty());
+        drop(d);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

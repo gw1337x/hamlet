@@ -636,7 +636,7 @@ fn vulkan_live_direct_dispatch_mesh_depth_bounds_and_depth_bias() {
     );
     let tel = rt.telemetry_snapshot().call_counts;
     assert_eq!(tel["ID3D12GraphicsCommandList::DispatchMesh(recorded)"], 1, "{tel:?}");
-    presenter.pipeline_cache_mut().insert_mesh_with_state(pso, ms.clone(), fs.clone(), base);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(pso, ms.clone(), fs.clone(), base, crate::gpu::NGG_MESH);
     let mut cmds = vec![RecordedCmd::SetRenderTargets { colors: vec![target_a], depth: None }, RecordedCmd::ClearTarget { target: target_a, rgba_bits: black, rects: Vec::new() }];
     cmds.extend_from_slice(&view);
     cmds.extend(stream);
@@ -652,8 +652,8 @@ fn vulkan_live_direct_dispatch_mesh_depth_bounds_and_depth_bias() {
     // ---- phase 2: depth bounds -------------------------------------------------------------
     const PSO_BOUNDS: usize = 0x5012_b001;
     const PSO_PLAIN: usize = 0x5012_b002;
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_BOUNDS, ms.clone(), fs.clone(), GraphicsState { depth_bounds: true, ..base });
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_PLAIN, ms.clone(), fs.clone(), base);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_BOUNDS, ms.clone(), fs.clone(), GraphicsState { depth_bounds: true, ..base }, crate::gpu::NGG_MESH);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_PLAIN, ms.clone(), fs.clone(), base, crate::gpu::NGG_MESH);
     let bounds_frame = |pso: usize, bounds: Option<(f32, f32)>| {
         let mut c = vec![
             RecordedCmd::ClearTarget { target: target_b, rgba_bits: black, rects: Vec::new() },
@@ -678,8 +678,8 @@ fn vulkan_live_direct_dispatch_mesh_depth_bounds_and_depth_bias() {
     // ---- phase 3: depth bias ---------------------------------------------------------------
     const PSO_FILL: usize = 0x5012_c001;
     const PSO_LESS: usize = 0x5012_c002;
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_FILL, ms.clone(), fs.clone(), GraphicsState { depth_enable: true, depth_write: true, depth_func: 8, ..base });
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_LESS, ms, fs, GraphicsState { depth_enable: true, depth_write: false, depth_func: 2, depth_bias: true, ..base });
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_FILL, ms.clone(), fs.clone(), GraphicsState { depth_enable: true, depth_write: true, depth_func: 8, ..base }, crate::gpu::NGG_MESH);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO_LESS, ms, fs, GraphicsState { depth_enable: true, depth_write: false, depth_func: 2, depth_bias: true, ..base }, crate::gpu::NGG_MESH);
     let bias_frame = |constant: f32, clamp: f32| {
         let mut c = vec![
             RecordedCmd::ClearTarget { target: target_c, rgba_bits: black, rects: Vec::new() },

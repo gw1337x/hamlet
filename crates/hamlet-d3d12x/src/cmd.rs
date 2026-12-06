@@ -2021,8 +2021,8 @@ impl D3D12XRuntime {
             let ps_va = self.resolve_getpc_va(native.ps_uses_getpc, native.ps_host, native.ps_hash, || {
                 native.with_bytecode(|_, ps| self.gpu.code_copy(ps))
             });
-            match self.compile_cache.get_or_compile_for_sparse(native, vs_va, ps_va, sparse_va) {
-                Ok(pair) => {
+            match self.compile_cache.get_or_compile_program(native, vs_va, ps_va, sparse_va) {
+                Ok(gpu::CompiledProgram { pair, subgroup_size }) => {
                     crate::recipes::note(crate::recipes::graphics_key(native));
                     // m6 p3g: the passes earlier draws of this program ran in, so its Vulkan
                     // pipelines start building now instead of at the first draw.
@@ -2033,7 +2033,7 @@ impl D3D12XRuntime {
                     );
                     note_native_pso(pso, native, &p.kind.to_string());
                     let disk_key = gpu::graphics_disk_key(native, vs_va, ps_va);
-                    self.register_compiled_program(pso, pair.0, pair.1, native.state, native.mesh, variants, disk_key, Some(sparse_va));
+                    self.register_compiled_program(pso, pair.0, pair.1, native.state, crate::gpu::first_stage(native.mesh, subgroup_size), variants, disk_key, Some(sparse_va));
                     if !crate::device::log_3d()
                         && std::env::var_os("HAMLET_GFX_DUMP_DIR").is_none()
                         && disk_key.is_some_and(|k| crate::spirv_disk::contains_for_compiler_id(pack_id, &k))
@@ -3066,8 +3066,8 @@ impl D3D12XRuntime {
             let code_va = self.resolve_getpc_va(native.cs_uses_getpc, native.cs_host, native.cs_hash, || {
                 native.with_blobs(|cs, _, _, _| self.gpu.code_copy(cs))
             });
-            match self.compute_cache.get_or_compile_for_sparse(native, &regs, code_va, sparse_va) {
-                Ok(spirv) => {
+            match self.compute_cache.get_or_compile_compute(native, &regs, code_va, sparse_va) {
+                Ok(gpu::CompiledCompute { spirv, subgroup_size }) => {
                     hamlet_vk::pixel_watch::register_pso(
                         pso,
                         hamlet_vk::pixel_watch::PsoHashes { cs: native.cs_hash, ..Default::default() },
@@ -3086,7 +3086,7 @@ impl D3D12XRuntime {
                             code_va.filter(|&v| v != 0 && native.cs_uses_getpc).unwrap_or(0),
                         ],
                     ));
-                    self.register_compiled_compute_shared_with_key(pso, spirv, regs.threads[0], regs.wave_size(), disk_key, Some(sparse_va));
+                    self.register_compiled_compute_shared_with_key(pso, spirv, regs.threads[0], subgroup_size, disk_key, Some(sparse_va));
                     if !crate::device::log_3d()
                         && std::env::var_os("HAMLET_CS_DUMP_DIR").is_none()
                         && disk_key.is_some_and(|k| crate::spirv_disk::contains_for_compiler_id(pack_id, &k))
@@ -3101,8 +3101,11 @@ impl D3D12XRuntime {
     }
 }
 
-/// `HAMLET_COMPUTE_WAVE32=1`: run wave32 compute programs (off by default, see
-/// `ensure_native_compute`).
+/// `HAMLET_COMPUTE_WAVE32=1`: run guest-native Wave32 compute programs as Wave32 with their own
+/// 32-bit lane masks (off by default, see `ensure_native_compute`). Not to be confused with
+/// `HAMLET_NARROW_WAVE32` (`hamlet_spv::narrow_wave32_enabled`, default on), which runs verified
+/// guest *Wave64* compute programs on host subgroups of 32; see
+/// `hamlet_spv::direct_mesh_export_enabled` for all four wave/mesh switches.
 pub fn compute_wave32_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("HAMLET_COMPUTE_WAVE32").is_ok_and(|v| v == "1"))
@@ -4312,7 +4315,10 @@ unsafe extern "system" fn cl_resolve_query_data(
 }
 
 /// `HAMLET_DIRECT_MESH=0`: direct `DispatchMesh` calls are counted and dropped, as before
-/// m6 p3m12 (A/B check).
+/// m6 p3m12 (A/B check). Default on: guest `DispatchMesh` is forwarded to
+/// `vkCmdDrawMeshTasks*`. Not to be confused with `HAMLET_DIRECT_MESH_EXPORT`
+/// (`hamlet_spv::direct_mesh_export_enabled`, default on), which changes how a mesh module writes
+/// its outputs; that doc lists all four wave/mesh switches.
 fn direct_mesh_on() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *K.get_or_init(|| std::env::var("HAMLET_DIRECT_MESH").map_or(true, |v| v != "0"))

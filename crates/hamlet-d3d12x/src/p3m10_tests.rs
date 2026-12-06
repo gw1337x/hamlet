@@ -456,14 +456,16 @@ fn non_bvh_shader_spirv_is_byte_identical_to_previous_pack() {
         return;
     }
     let pack_bytes = std::fs::read(&pack_path).expect("read prev pack");
-    let (prev_map, _) =
-        crate::spirv_disk::scan(&pack_bytes, 0x4ed1_ec9e_03e6_0e9eu64).expect("scan prev pack");
+    // A format-1 pack (written before M7-V3 added the subgroup size) no longer decodes.
+    let Some((prev_map, _)) = crate::spirv_disk::scan(&pack_bytes, 0x4ed1_ec9e_03e6_0e9eu64) else {
+        return;
+    };
     let mut checked = 0usize;
     for (&(kind, key), entry) in &prev_map {
         if kind != crate::spirv_disk::KIND_COMPUTE {
             continue;
         }
-        let Ok(prev_mods) = entry else { continue };
+        let Ok(prev) = entry else { continue };
         let code_hash = key[0];
         let code_path = code_dir.join(format!("{code_hash:016x}.bin"));
         let Ok(code) = std::fs::read(&code_path) else {
@@ -485,7 +487,7 @@ fn non_bvh_shader_spirv_is_byte_identical_to_previous_pack() {
         let fresh = crate::native_compile::compile_native_compute(&code, &regs, code_va)
             .unwrap_or_else(|e| panic!("recompile non-BVH 0x{code_hash:016x}: {e}"));
         assert_eq!(
-            fresh, prev_mods[0],
+            fresh, prev.modules[0],
             "non-BVH compute shader 0x{code_hash:016x} SPIR-V diverged from 4ed1ec9e03e60e9e.pack!"
         );
         checked += 1;

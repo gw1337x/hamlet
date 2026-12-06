@@ -21,7 +21,7 @@
 //! ([`flush_all_disk_caches`]). `HAMLET_PIPELINE_CACHE=0` turns the disk caches off. The root
 //! is `HAMLET_CACHE_DIR`, else `<parent of HAMLET_PLS_DIR>\cache`.
 
-use crate::pipeline::{self, GraphicsState, PassFormats};
+use crate::pipeline::{self, FirstStage, GraphicsState, PassFormats};
 use ash::vk;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
@@ -622,8 +622,8 @@ pub(crate) enum JobKind {
         fs: Arc<Vec<u32>>,
         gs: Option<Vec<u32>>,
         state: GraphicsState,
-        /// `vs` is a `MeshEXT` module; `fs` may be empty.
-        mesh: bool,
+        /// `vs` is a `MeshEXT` module when this is a mesh stage; `fs` may be empty then.
+        first: FirstStage,
         /// Inject `EarlyFragmentTests` into `fs` (`SetPixelShaderDepthForceZOrderX`, m6 p3m14a).
         force_early_z: bool,
         label: String,
@@ -1263,7 +1263,7 @@ fn run_job(sh: &Shared, device: &ash::Device, ticket: u64, job: JobKind) -> Opti
             }
             Some(Done { ticket, result, module_us, create_us })
         }
-        JobKind::Graphics { layout, pass, topology, vs, fs, gs, state, mesh, force_early_z, label } => {
+        JobKind::Graphics { layout, pass, topology, vs, fs, gs, state, first, force_early_z, label } => {
             let t = Instant::now();
             let early_z = force_early_z || state.depth_before_shader;
             let dual_src = !fs.is_empty() && pipeline::dual_src_active(&state, &pass.colors, &fs);
@@ -1272,7 +1272,7 @@ fn run_job(sh: &Shared, device: &ash::Device, ticket: u64, job: JobKind) -> Opti
             let fs_wave32 = !fs_words.is_empty() && !pipeline::spirv_uses_subgroup_ops(fs_words);
             let mut tm = ModuleUse::new(&sh.modules, device);
             let (vm, vc) = tm.get(&vs);
-            if mesh {
+            if let FirstStage::Mesh(mesh) = first {
                 let fm = (!fs_words.is_empty()).then(|| tm.get(fs_words).0);
                 let module_us = us(t);
                 let t = Instant::now();
@@ -1282,7 +1282,7 @@ fn run_job(sh: &Shared, device: &ash::Device, ticket: u64, job: JobKind) -> Opti
                         None => None,
                     };
                     let cache_guard = sh.disk.cache.read().unwrap_or_else(|p| p.into_inner());
-                    pipeline::create_mesh_pipeline(device, *cache_guard, layout, &pass, vm?, fm, &state, dual_src, pipeline::eds_enabled(), fs_wave32).map_err(|e| format!("{e:#}"))
+                    pipeline::create_mesh_pipeline(device, *cache_guard, layout, &pass, vm?, fm, &state, dual_src, pipeline::eds_enabled(), fs_wave32, mesh).map_err(|e| format!("{e:#}"))
                 })();
                 if let (Ok(pipe), Some(ext)) = (&result, &sh.pipe_exec) {
                     crate::log_pipeline_executable_stats(ext, *pipe, &format!("mesh:{label}"));

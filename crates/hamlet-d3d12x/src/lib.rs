@@ -142,6 +142,9 @@ impl D3D12XRuntime {
                 hamlet_vk::sparse_va_enabled(),
                 hamlet_vk::VramMirrorPool::env_enabled(),
             );
+            vk_bridge::sync_narrow_wave32_capability(
+                v.caps.supports_required_subgroup32(hamlet_vk::ash::vk::ShaderStageFlags::COMPUTE),
+            );
             // Under hardware sparse VA, enable GPU-writable / UAV tracking immediately before
             // Frame 1 resources are created (refined to exact `mirror.is_enabled()` on presenter
             // attach); leave `HAMLET_SPARSE_VA=0` 100% identical to M7-V1.
@@ -373,4 +376,10 @@ mod p3m17a_tests;
 #[cfg(test)]
 mod p3m17b_tests;
 #[cfg(test)]
+mod direct_mesh_export_tests;
+#[cfg(test)]
 mod sparse_va_e2e_tests;
+#[cfg(test)]
+mod m7v3_subgroup_tests;
+#[cfg(test)]
+mod m7v3_narrow_tests;

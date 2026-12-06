@@ -591,10 +591,18 @@ pub fn access_permitted(addr: usize, is_write: bool) -> bool {
     if state != MEM_COMMIT || prot & PAGE_GUARD != 0 {
         return false;
     }
-    // PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY.
-    let writable = matches!(prot & 0xFF, 0x04 | 0x08 | 0x40 | 0x80);
-    // PAGE_READONLY, PAGE_EXECUTE_READ.
-    writable || (!is_write && matches!(prot & 0xFF, 0x02 | 0x20))
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    let base = prot & 0xFF;
+    let writable = matches!(
+        base,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    );
+    writable || (!is_write && matches!(base, PAGE_READONLY | PAGE_EXECUTE_READ))
 }
 
 /// `(State, Protect, Type, RegionSize)` of the region at `addr` (`VirtualQuery`; diagnostics and

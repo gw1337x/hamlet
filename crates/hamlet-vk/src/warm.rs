@@ -11,7 +11,7 @@
 //! several threads: the cache is created without `EXTERNALLY_SYNCHRONIZED`.
 
 use crate::compile_pool::{DeviceIdentity, atomic_write_parts, crc32, decode_cache_file, encode_cache_header};
-use crate::pipeline::{self, GraphicsState, PassFormats};
+use crate::pipeline::{self, FirstStage, GraphicsState, PassFormats};
 use crate::{BindlessResources, VkConfig, VkContext};
 use anyhow::{Context, Result};
 use ash::vk;
@@ -23,15 +23,16 @@ pub enum WarmJob<'a> {
     Compute {
         spirv: &'a [u32],
         local_x: u32,
+        /// `requiredSubgroupSize` of the compiled artifact (0 = don't care).
         wave: u32,
     },
     Graphics {
-        /// Vertex module, or the `MeshEXT` module when `mesh`.
+        /// Vertex module, or the `MeshEXT` module when `first` is a mesh stage.
         vs: &'a [u32],
         /// Fragment module (may be empty for a depth-only mesh pipeline).
         fs: &'a [u32],
         state: GraphicsState,
-        mesh: bool,
+        first: FirstStage,
         topology: vk::PrimitiveTopology,
         rect_list: bool,
         pass: &'a PassFormats,
@@ -146,6 +147,11 @@ impl Warmer {
         self.vk.resolve_sparse_va_mode(crate::sparse_va_enabled(), crate::VramMirrorPool::env_enabled())
     }
 
+    /// Whether compute pipelines can require subgroup size 32 (M7-V3 Wave32 Narrowing).
+    pub fn compute_subgroup32_supported(&self) -> bool {
+        self.vk.caps.supports_required_subgroup32(vk::ShaderStageFlags::COMPUTE)
+    }
+
     fn module(&self, words: &[u32]) -> Result<vk::ShaderModule> {
         unsafe { self.vk.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }.context("vkCreateShaderModule failed")
     }
@@ -177,7 +183,7 @@ impl Warmer {
                 let p = pipeline::create_compute_pipeline(d, self.cache, layout, m, local_x, wave)?;
                 Ok((p, ms(t)))
             }
-            WarmJob::Graphics { vs, fs, state, mesh, topology, rect_list, pass } => {
+            WarmJob::Graphics { vs, fs, state, first, topology, rect_list, pass } => {
                 let dual_src = !fs.is_empty() && pipeline::dual_src_active(&state, &pass.colors, fs);
                 let retyped = if fs.is_empty() {
                     None
@@ -188,7 +194,7 @@ impl Warmer {
                 let fs_wave32 = !fs_words.is_empty() && !pipeline::spirv_uses_subgroup_ops(fs_words);
                 let vm = self.module(vs)?;
                 modules.push(vm);
-                if mesh {
+                if let FirstStage::Mesh(mesh) = first {
                     let fm = if fs_words.is_empty() {
                         None
                     } else {
@@ -198,7 +204,7 @@ impl Warmer {
                     };
                     module_ms = ms(t);
                     let t = Instant::now();
-                    let p = pipeline::create_mesh_pipeline(d, self.cache, self.layout, pass, vm, fm, &state, dual_src, pipeline::eds_enabled(), fs_wave32)?;
+                    let p = pipeline::create_mesh_pipeline(d, self.cache, self.layout, pass, vm, fm, &state, dual_src, pipeline::eds_enabled(), fs_wave32, mesh)?;
                     return Ok((p, ms(t)));
                 }
                 let fm = if fs_words.is_empty() {

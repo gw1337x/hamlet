@@ -8,6 +8,7 @@ mod stage;
 mod structured;
 mod typed;
 mod valu;
+mod wave;
 
 pub use mem::{
     ATOMIC64_STORAGE_OFFSET, COMPARE_SAMPLER_OFFSET, DIAG_IMAGE_OOB_BINDING, DIAG_IMAGE_OOB_COUNT,
@@ -32,6 +33,8 @@ use hamlet_rdna::{
     VectorCarryOp,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub use wave::MESH_SUBGROUP_SIZE;
+use wave::WaveGeometry;
 
 /// Why a decoded program cannot (yet) be lowered to SPIR-V.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +253,9 @@ struct SpvBuilder {
     var_lid: u32,
     var_sg_size: u32,
     var_sg_lid: u32,
+    /// `LocalInvocationIndex` / `SubgroupId` inputs (declared only for `Narrowed64on32`).
+    var_lidx: u32,
+    var_sg_id: u32,
     var_pc: u32,
     var_lds: u32,
     lds_dwords: u32,
@@ -266,7 +272,7 @@ struct SpvBuilder {
     in_lifted_callback: bool,
     vgpr_vars: BTreeMap<u8, u32>,
     var_exec: u32,
-    /// When `split_u32_masks() && !wave32`, `var_exec` holds `exec_lo` (`ty_u32`) and
+    /// When `pair_u32_masks()`, `var_exec` holds `exec_lo` (`ty_u32`) and
     /// `var_exec_hi` holds `exec_hi` (`ty_u32`).
     var_exec_hi: u32,
     /// Cached `((exec >> lane_id) & 1) != 0` boolean updated only when `var_exec` changes.
@@ -291,6 +297,8 @@ struct SpvBuilder {
     val_lane_bit_mask: u32,
     /// Precomputed `val_lane_id >= 32` for Wave64 32-bit `lane_bit` tests.
     val_lane_in_hi: u32,
+    /// `Narrowed64on32`: this subgroup runs guest half 1 (subgroup-uniform `ty_bool`).
+    val_half_hi: u32,
     val_wg_x: u32,
     val_page_table_bda: u32,
     val_zero_page: u32,
@@ -339,8 +347,14 @@ struct SpvBuilder {
 
     opts: CompileOptions,
     use_float_controls2: bool,
-    /// Lane masks are single SGPRs (`ShaderAbi::wave32`).
-    wave32: bool,
+    /// How guest lanes map onto the host subgroup and how guest lane masks are represented
+    /// (`wave.rs`). Every wave-size-dependent construction goes through it.
+    geom: WaveGeometry,
+    /// `Narrowed64on32`: pcs of the 64-bit zero tests evaluated over the subgroup's own half
+    /// (`hamlet_ir::NarrowReport::masked_zero_tests`).
+    narrow_masked_zero_tests: BTreeSet<u32>,
+    /// Byte pc of the guest instruction being emitted.
+    cur_pc: u32,
     /// When `ShaderAbi::explicit_wave32` disagreed with the single-lane code heuristic:
     /// `Some((hw_wave32, heuristic_wave32))`.
     ps_w32_disagreement: Option<(bool, bool)>,
@@ -382,11 +396,14 @@ impl SpvBuilder {
         orig_ir: &IrModule,
         opts: &CompileOptions,
         lifted: Vec<ray_query_lift::LiftedBvh64Loop>,
+        narrow_masked_zero_tests: Option<&BTreeSet<u32>>,
     ) -> Self {
         let use_fc2 = opts.enable_float_controls2 && ir.uses_fp_ops;
         let lifted_map: HashMap<u32, ray_query_lift::LiftedBvh64Loop> =
             lifted.into_iter().map(|lp| (lp.entry_block, lp)).collect();
         let wave32 = opts.abi.is_some_and(|a| a.explicit_wave32.unwrap_or(a.wave32));
+        let stage = opts.abi.map_or(ShaderStage::Compute, |a| a.stage);
+        let geom = WaveGeometry::select(stage, wave32, narrow_masked_zero_tests.is_some(), !lifted_map.is_empty());
         let pre_consts = if !lifted_map.is_empty() {
             compute_block_sgpr_consts(orig_ir, wave32)
         } else {
@@ -478,6 +495,8 @@ impl SpvBuilder {
             var_lid: 0,
             var_sg_size: 0,
             var_sg_lid: 0,
+            var_lidx: 0,
+            var_sg_id: 0,
             var_pc: 0,
             var_lds: 0,
             lds_dwords: 0,
@@ -500,6 +519,7 @@ impl SpvBuilder {
             val_lane_id: 0,
             val_lane_bit_mask: 0,
             val_lane_in_hi: 0,
+            val_half_hi: 0,
             val_wg_x: 0,
             val_page_table_bda: 0,
             val_zero_page: 0,
@@ -531,9 +551,14 @@ impl SpvBuilder {
             skip_dead_scc: false,
             opts: opts.clone(),
             use_float_controls2: use_fc2,
-            wave32: opts.abi.is_some_and(|a| a.explicit_wave32.unwrap_or(a.wave32)),
+            geom,
+            narrow_masked_zero_tests: narrow_masked_zero_tests
+                .filter(|_| geom == WaveGeometry::Narrowed64on32)
+                .cloned()
+                .unwrap_or_default(),
+            cur_pc: 0,
             ps_w32_disagreement: None,
-            stage: opts.abi.map_or(ShaderStage::Compute, |a| a.stage),
+            stage,
             single_lane: opts.abi.is_some_and(|a| !a.stage.is_multi_lane()),
             spill_shadows: BTreeMap::new(),
             spill_only_vgprs: BTreeSet::new(),
@@ -962,6 +987,18 @@ impl SpvBuilder {
                 self.var_sg_size,
                 self.var_sg_lid,
             ]);
+            if self.geom == WaveGeometry::Narrowed64on32 {
+                for (var, builtin) in [
+                    (&mut self.var_lidx, BUILTIN_LOCAL_INVOCATION_INDEX),
+                    (&mut self.var_sg_id, BUILTIN_SUBGROUP_ID),
+                ] {
+                    *var = self.next_id;
+                    self.next_id += 1;
+                    self.types_consts.push(inst(OP_VARIABLE, &[self.ty_ptr_input_u32, *var, SC_INPUT]));
+                    self.annotations.push(inst(OP_DECORATE, &[*var, DEC_BUILTIN, builtin]));
+                }
+                self.interface.extend([self.var_lidx, self.var_sg_id]);
+            }
             if self.stage == ShaderStage::Mesh {
                 self.init_mesh_io(ir);
             }
@@ -1430,24 +1467,6 @@ impl SpvBuilder {
         }
     }
 
-    /// Prove subgroup uniformity of a `u32` value via `OpGroupNonUniformBroadcastFirst` under
-    /// `fast_codegen` in multi-lane stages (Compute and Mesh) outside lifted RT callbacks.
-    /// Returns `val` unchanged otherwise.
-    pub(super) fn subgroup_broadcast_first_u32(&mut self, val: u32) -> u32 {
-        if self.fast_codegen && !self.single_lane && !self.in_lifted_callback {
-            self.require_cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-            let c_sg = self.const_u32(SCOPE_SUBGROUP);
-            let r = self.id();
-            self.body.push(inst(
-                OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
-                &[self.ty_u32, r, c_sg, val],
-            ));
-            r
-        } else {
-            val
-        }
-    }
-
     fn write_sgpr(&mut self, s: u8, val: u32) {
         // Every write invalidates the tracked constant; `emit_inst` records it again after
         // a constant move.
@@ -1532,196 +1551,6 @@ impl SpvBuilder {
         }
     }
 
-    /// True when `var_exec` and `var_vcc` are stored natively as `ty_u32` (with `var_vcc_hi`
-    /// holding `s107` separately), eliminating thousands of `u32 <-> u64` `OpUConvert` ops in Wave32.
-    #[inline]
-    pub(super) fn u32_masks(&self) -> bool {
-        self.fast_codegen && self.wave32
-    }
-
-    /// True when `EXEC` and `VCC` are stored as split `ty_u32` Function variables
-    /// (`var_exec` + `var_exec_hi` when `!wave32`, `var_vcc` + `var_vcc_hi`), eliminating
-    /// `u32 <-> u64` `OpUConvert` round-trips in both Wave32 and Wave64.
-    #[inline]
-    pub(super) fn split_u32_masks(&self) -> bool {
-        self.fast_codegen
-    }
-
-    /// Compute `((exec >> lane_id) & 1) != 0` from a 64-bit mask.
-    fn compute_lane_active_from_exec(&mut self, exec: u32) -> u32 {
-        self.lane_bit(exec)
-    }
-
-    /// Load the low 32 bits of `EXEC` (`ty_u32`) natively without `u64` conversion.
-    pub(super) fn load_exec_u32(&mut self) -> u32 {
-        if self.split_u32_masks() {
-            self.load_var_u32(self.var_exec)
-        } else {
-            let v = self.load_var_u64(self.var_exec);
-            self.u64_lo(v)
-        }
-    }
-
-    /// Load `EXEC` as a `(lo, hi)` `ty_u32` pair with zero `OpUConvert` under `split_u32_masks()`.
-    pub(super) fn load_exec_pair(&mut self) -> (u32, u32) {
-        if self.split_u32_masks() {
-            let lo = self.load_var_u32(self.var_exec);
-            let hi = if self.wave32 {
-                self.const_u32(0)
-            } else {
-                self.load_var_u32(self.var_exec_hi)
-            };
-            (lo, hi)
-        } else {
-            let v = self.load_var_u64(self.var_exec);
-            let lo = self.u64_lo(v);
-            let hi = if self.wave32 {
-                self.const_u32(0)
-            } else {
-                self.u64_hi(v)
-            };
-            (lo, hi)
-        }
-    }
-
-    /// Load `EXEC` as `ty_u64` (zero-extending in Wave32 `split_u32_masks` mode).
-    pub(super) fn load_exec_u64(&mut self) -> u32 {
-        if self.split_u32_masks() {
-            let lo = self.load_var_u32(self.var_exec);
-            if self.wave32 {
-                self.zext64(lo)
-            } else {
-                let hi = self.load_var_u32(self.var_exec_hi);
-                self.pack_u64(lo, hi)
-            }
-        } else {
-            self.load_var_u64(self.var_exec)
-        }
-    }
-
-    /// Load `vcc_lo` (`ty_u32`) natively without `u64` conversion.
-    pub(super) fn load_vcc_u32(&mut self) -> u32 {
-        if self.split_u32_masks() {
-            self.load_var_u32(self.var_vcc)
-        } else {
-            let v = self.load_var_u64(self.var_vcc);
-            self.u64_lo(v)
-        }
-    }
-
-    /// Load `VCC` as a `(lo, hi)` `ty_u32` pair with zero `OpUConvert` under `split_u32_masks()`.
-    pub(super) fn load_vcc_pair(&mut self) -> (u32, u32) {
-        if self.split_u32_masks() {
-            (
-                self.load_var_u32(self.var_vcc),
-                self.load_var_u32(self.var_vcc_hi),
-            )
-        } else {
-            let v = self.load_var_u64(self.var_vcc);
-            (self.u64_lo(v), self.u64_hi(v))
-        }
-    }
-
-    /// Load full 64-bit `VCC` (`{vcc_hi, vcc_lo}`).
-    pub(super) fn load_vcc_u64(&mut self) -> u32 {
-        if self.split_u32_masks() {
-            let lo = self.load_var_u32(self.var_vcc);
-            let hi = self.load_var_u32(self.var_vcc_hi);
-            self.pack_u64(lo, hi)
-        } else {
-            self.load_var_u64(self.var_vcc)
-        }
-    }
-
-    /// Write `var_exec` (and `var_exec_hi` in Wave64) natively from `(lo, hi)` `ty_u32` halves
-    /// and keep `var_lane_active` in sync with zero `OpUConvert`.
-    pub(super) fn set_exec_pair(&mut self, lo: u32, hi: u32) {
-        assert!(!self.exec_always_active, "set_exec_pair called on exec_always_active shader");
-        if self.split_u32_masks() {
-            self.store_var(self.var_exec, lo);
-            if !self.wave32 {
-                self.store_var(self.var_exec_hi, hi);
-            }
-            if self.var_lane_active != 0 {
-                let active = if self.wave32 {
-                    self.lane_bit_u32(lo)
-                } else {
-                    self.lane_bit_pair(lo, hi)
-                };
-                self.store_var(self.var_lane_active, active);
-            }
-        } else {
-            let packed = if self.wave32 {
-                let c0 = self.const_u32(0);
-                self.pack_u64(lo, c0)
-            } else {
-                self.pack_u64(lo, hi)
-            };
-            self.set_exec(packed);
-        }
-    }
-
-    /// Write `var_exec` natively from a 32-bit mask (zero-extending upper 32 bits) and keep
-    /// `var_lane_active` in sync.
-    pub(super) fn set_exec_u32(&mut self, new_lo: u32) {
-        assert!(!self.exec_always_active, "set_exec_u32 called on exec_always_active shader");
-        if self.u32_masks() {
-            self.store_var(self.var_exec, new_lo);
-            if self.var_lane_active != 0 {
-                let active = self.lane_bit_u32(new_lo);
-                self.store_var(self.var_lane_active, active);
-            }
-        } else if self.split_u32_masks() {
-            let zero = self.const_u32(0);
-            self.set_exec_pair(new_lo, zero);
-        } else {
-            let zero = self.const_u32(0);
-            let packed = self.pack_u64(new_lo, zero);
-            self.set_exec(packed);
-        }
-    }
-
-    /// Write `var_exec` (from a `ty_u64` value) and keep `var_lane_active` synchronized.
-    pub(super) fn set_exec(&mut self, new_exec: u32) {
-        assert!(!self.exec_always_active, "set_exec called on exec_always_active shader");
-        if self.u32_masks() {
-            let lo = self.u64_lo(new_exec);
-            self.set_exec_u32(lo);
-            return;
-        }
-        if self.split_u32_masks() {
-            let lo = self.u64_lo(new_exec);
-            let hi = self.u64_hi(new_exec);
-            self.set_exec_pair(lo, hi);
-            return;
-        }
-        self.store_var(self.var_exec, new_exec);
-        if self.var_lane_active != 0 {
-            let active = self.compute_lane_active_from_exec(new_exec);
-            self.store_var(self.var_lane_active, active);
-        }
-    }
-
-    /// Evaluate whether the current lane is active in `EXEC`.
-    fn emit_lane_active(&mut self) -> u32 {
-        if self.exec_always_active {
-            return self.const_true;
-        }
-        if self.var_lane_active != 0 {
-            return self.load_var_bool(self.var_lane_active);
-        }
-        if self.u32_masks() {
-            let exec32 = self.load_var_u32(self.var_exec);
-            self.lane_bit_u32(exec32)
-        } else if self.split_u32_masks() {
-            let (lo, hi) = self.load_exec_pair();
-            self.lane_bit_pair(lo, hi)
-        } else {
-            let exec = self.load_var_u64(self.var_exec);
-            self.compute_lane_active_from_exec(exec)
-        }
-    }
-
     /// Masked VGPR write respecting RDNA 2 `EXEC` per-lane mask.
     fn write_vgpr_masked(&mut self, v: u8, new_val: u32) {
         let Some(&var) = self.vgpr_vars.get(&v) else {
@@ -1790,26 +1619,9 @@ impl SpvBuilder {
             Operand::Sgpr(s) => self.read_sgpr(s),
             Operand::Vgpr(v) => self.read_vgpr(v),
             Operand::VccLo => self.load_vcc_u32(),
-            Operand::VccHi => {
-                if self.split_u32_masks() {
-                    self.load_var_u32(self.var_vcc_hi)
-                } else {
-                    let v = self.load_var_u64(self.var_vcc);
-                    self.u64_hi(v)
-                }
-            }
+            Operand::VccHi => self.read_vcc_hi(),
             Operand::ExecLo => self.load_exec_u32(),
-            Operand::ExecHi => {
-                if self.u32_masks() {
-                    // RDNA 2 Wave32 hardware hardwires `EXEC_HI` to 0 (reads 0, writes ignored).
-                    self.const_u32(0)
-                } else if self.split_u32_masks() {
-                    self.load_var_u32(self.var_exec_hi)
-                } else {
-                    let v = self.load_var_u64(self.var_exec);
-                    self.u64_hi(v)
-                }
-            }
+            Operand::ExecHi => self.read_exec_hi(),
             Operand::M0 => self.load_var_u32(self.var_m0),
             Operand::InlineInt(i) => self.const_u32(i as u32),
             Operand::InlineFloat(bits) => self.const_u32(bits),
@@ -1817,32 +1629,7 @@ impl SpvBuilder {
             Operand::Null => self.const_u32(0),
             Operand::Scc => self.scc_as_u32(),
             Operand::VccZ | Operand::ExecZ => {
-                let zero = if self.wave32 {
-                    let lo = if op == Operand::VccZ {
-                        self.load_vcc_u32()
-                    } else {
-                        self.load_exec_u32()
-                    };
-                    let c0 = self.const_u32(0);
-                    self.op2(OP_I_EQUAL, self.ty_bool, lo, c0)
-                } else if self.split_u32_masks() {
-                    let (lo, hi) = if op == Operand::VccZ {
-                        self.load_vcc_pair()
-                    } else {
-                        self.load_exec_pair()
-                    };
-                    let both = self.op2(OP_BITWISE_OR, self.ty_u32, lo, hi);
-                    let c0 = self.const_u32(0);
-                    self.op2(OP_I_EQUAL, self.ty_bool, both, c0)
-                } else {
-                    let mask = if op == Operand::VccZ {
-                        self.load_vcc_u64()
-                    } else {
-                        self.load_exec_u64()
-                    };
-                    let c0_64 = self.const_u64(0);
-                    self.op2(OP_I_EQUAL, self.ty_bool, mask, c0_64)
-                };
+                let zero = self.mask_reg_cmp_zero(op == Operand::VccZ, OP_I_EQUAL);
                 let c1 = self.const_u32(1);
                 let c0 = self.const_u32(0);
                 self.select(self.ty_u32, zero, c1, c0)
@@ -1887,60 +1674,10 @@ impl SpvBuilder {
     fn write_sdst_u32(&mut self, dst: ScalarDst, val: u32) {
         match dst {
             ScalarDst::Sgpr(s) => self.write_sgpr(s, val),
-            ScalarDst::VccLo => {
-                // Always preserve `vcc_hi` (`s107`): in RDNA 2 Wave32, the shader compiler
-                // allocates `vcc_hi` as an independent general-purpose 32-bit SGPR, while
-                // `BranchCond::VccZ/VccNz` and `Operand::VccZ` inspect only `vcc_lo`.
-                if self.split_u32_masks() {
-                    self.store_var(self.var_vcc, val);
-                } else {
-                    let cur = self.load_var_u64(self.var_vcc);
-                    let hi = self.u64_hi(cur);
-                    let packed = self.pack_u64(val, hi);
-                    self.store_var(self.var_vcc, packed);
-                }
-            }
-            ScalarDst::VccHi => {
-                if self.split_u32_masks() {
-                    self.store_var(self.var_vcc_hi, val);
-                } else {
-                    let cur = self.load_var_u64(self.var_vcc);
-                    let lo = self.u64_lo(cur);
-                    let packed = self.pack_u64(lo, val);
-                    self.store_var(self.var_vcc, packed);
-                }
-            }
-            ScalarDst::ExecLo => {
-                if self.u32_masks() {
-                    self.set_exec_u32(val);
-                } else if self.split_u32_masks() {
-                    let hi = self.load_var_u32(self.var_exec_hi);
-                    self.set_exec_pair(val, hi);
-                } else {
-                    let hi = if self.wave32 {
-                        self.const_u32(0)
-                    } else {
-                        let cur = self.load_var_u64(self.var_exec);
-                        self.u64_hi(cur)
-                    };
-                    let packed = self.pack_u64(val, hi);
-                    self.set_exec(packed);
-                }
-            }
-            ScalarDst::ExecHi => {
-                // RDNA 2 Wave32 hardware hardwires `EXEC_HI` to 0; writes to `EXEC_HI` are no-ops.
-                if self.u32_masks() {
-                    // no-op
-                } else if self.split_u32_masks() {
-                    let lo = self.load_var_u32(self.var_exec);
-                    self.set_exec_pair(lo, val);
-                } else if !self.wave32 {
-                    let cur = self.load_var_u64(self.var_exec);
-                    let lo = self.u64_lo(cur);
-                    let packed = self.pack_u64(lo, val);
-                    self.set_exec(packed);
-                }
-            }
+            ScalarDst::VccLo => self.write_vcc_lo(val),
+            ScalarDst::VccHi => self.write_vcc_hi(val),
+            ScalarDst::ExecLo => self.write_exec_lo(val),
+            ScalarDst::ExecHi => self.write_exec_hi(val),
             ScalarDst::M0 => self.store_var(self.var_m0, val),
             ScalarDst::Null => {}
         }
@@ -1953,15 +1690,7 @@ impl SpvBuilder {
                 self.write_sgpr(s, lo);
                 self.write_sgpr(s + 1, hi);
             }
-            ScalarDst::VccLo => {
-                if self.split_u32_masks() {
-                    self.store_var(self.var_vcc, lo);
-                    self.store_var(self.var_vcc_hi, hi);
-                } else {
-                    let v64 = self.pack_u64(lo, hi);
-                    self.store_var(self.var_vcc, v64);
-                }
-            }
+            ScalarDst::VccLo => self.write_vcc_pair(lo, hi),
             ScalarDst::ExecLo => self.set_exec_pair(lo, hi),
             ScalarDst::Null => {}
             _ => self.write_sdst_u32(dst, lo),
@@ -1976,16 +1705,7 @@ impl SpvBuilder {
                 self.write_sgpr(s, lo);
                 self.write_sgpr(s + 1, hi);
             }
-            ScalarDst::VccLo => {
-                if self.split_u32_masks() {
-                    let lo = self.u64_lo(val64);
-                    let hi = self.u64_hi(val64);
-                    self.store_var(self.var_vcc, lo);
-                    self.store_var(self.var_vcc_hi, hi);
-                } else {
-                    self.store_var(self.var_vcc, val64);
-                }
-            }
+            ScalarDst::VccLo => self.write_vcc_u64(val64),
             ScalarDst::ExecLo => self.set_exec(val64),
             ScalarDst::Null => {}
             _ => {
@@ -2033,10 +1753,7 @@ impl SpvBuilder {
         if self.skip_dead_scc {
             return;
         }
-        let c0 = self.const_u64(0);
-        let nz = self.id();
-        self.body
-            .push(inst(OP_I_NOT_EQUAL, &[self.ty_bool, nz, val64, c0]));
+        let nz = self.mask_u64_nonzero(val64);
         self.set_scc_from_bool(nz);
     }
 
@@ -2044,8 +1761,7 @@ impl SpvBuilder {
         if self.skip_dead_scc {
             return;
         }
-        let both = self.op2(OP_BITWISE_OR, self.ty_u32, lo, hi);
-        let nz = self.u32_nonzero(both);
+        let nz = self.mask_pair_nonzero(lo, hi);
         self.set_scc_from_bool(nz);
     }
 
@@ -3608,6 +3324,7 @@ impl SpvBuilder {
         is_multi_block: bool,
     ) -> Result<(), EmitError> {
         let const_move = self.const_scalar_move(inst_ref);
+        self.cur_pc = pc_bytes;
         self.probe_before(pc_bytes, inst_ref); // @probe
         self.emit_inst_untracked(
             pc_bytes,
@@ -3666,7 +3383,9 @@ impl SpvBuilder {
             Inst::Barrier if self.stage == ShaderStage::Mesh => {
                 // Ends its block (IR); when `mesh_linear_phases` is false the phase loop runs
                 // the barrier (see `emit/mesh.rs`), otherwise `structured.rs` emits uniform
-                // `OpControlBarrier` between phases.
+                // `OpControlBarrier` between phases. Direct Mesh Export publishes a hoisted
+                // allocation word here, before that barrier.
+                self.emit_hoisted_alloc_publish(pc_bytes)?;
                 if !self.mesh_linear_phases {
                     let c1 = self.const_u32(1);
                     self.store_var(self.mesh.at_barrier, c1);
@@ -3704,7 +3423,7 @@ impl SpvBuilder {
                     self.write_sdst_u32(sdst, v);
                 }
                 ScalarAlu1Op::MovB64 => {
-                    if self.split_u32_masks() && !self.wave32 {
+                    if self.pair_u32_masks() {
                         let (lo, hi) = self.read_scalar64_pair(src0);
                         self.write_scalar64_pair(sdst, lo, hi);
                     } else {
@@ -3713,7 +3432,7 @@ impl SpvBuilder {
                     }
                 }
                 ScalarAlu1Op::NotB64 => {
-                    if self.split_u32_masks() && !self.wave32 {
+                    if self.pair_u32_masks() {
                         let (lo, hi) = self.read_scalar64_pair(src0);
                         let rlo = self.op1(OP_NOT, self.ty_u32, lo);
                         let rhi = self.op1(OP_NOT, self.ty_u32, hi);
@@ -3728,7 +3447,7 @@ impl SpvBuilder {
                     }
                 }
                 ScalarAlu1Op::Bcnt1I32B64 => {
-                    let (lo, hi) = if self.split_u32_masks() && !self.wave32 {
+                    let (lo, hi) = if self.pair_u32_masks() {
                         self.read_scalar64_pair(src0)
                     } else {
                         let v = self.read_operand_u64(src0);
@@ -3751,7 +3470,7 @@ impl SpvBuilder {
                     }
                 }
                 ScalarAlu1Op::AndSaveExecB64 => {
-                    if self.split_u32_masks() && !self.wave32 {
+                    if self.pair_u32_masks() {
                         let (old_lo, old_hi) = self.load_exec_pair();
                         let (m_lo, m_hi) = self.read_scalar64_pair(src0);
                         self.write_scalar64_pair(sdst, old_lo, old_hi);
@@ -3774,7 +3493,7 @@ impl SpvBuilder {
                     }
                 }
                 ScalarAlu1Op::OrSaveExecB64 => {
-                    if self.split_u32_masks() && !self.wave32 {
+                    if self.pair_u32_masks() {
                         let (old_lo, old_hi) = self.load_exec_pair();
                         let (m_lo, m_hi) = self.read_scalar64_pair(src0);
                         self.write_scalar64_pair(sdst, old_lo, old_hi);
@@ -3811,7 +3530,7 @@ impl SpvBuilder {
                         ScalarAlu2Op::XorB64 => OP_BITWISE_XOR,
                         _ => unreachable!(),
                     };
-                    if self.split_u32_masks() && !self.wave32 {
+                    if self.pair_u32_masks() {
                         let (a_lo, a_hi) = self.read_scalar64_pair(src0);
                         let (b_lo, b_hi) = self.read_scalar64_pair(src1);
                         let r_lo = self.op2(spv_op, self.ty_u32, a_lo, b_lo);
@@ -3828,7 +3547,7 @@ impl SpvBuilder {
                     }
                 }
                 ScalarAlu2Op::CselectB64 => {
-                    if self.split_u32_masks() && !self.wave32 {
+                    if self.pair_u32_masks() {
                         let (a_lo, a_hi) = self.read_scalar64_pair(src0);
                         let (b_lo, b_hi) = self.read_scalar64_pair(src1);
                         let p = self.scc_is_set();
@@ -4068,89 +3787,7 @@ impl SpvBuilder {
                 VectorAlu1Op::Nop => {}
                 VectorAlu1Op::ReadFirstLaneB32 => {
                     let val = self.read_operand_u32(src0);
-                    let c_sg = self.const_u32(SCOPE_SUBGROUP);
-                    let res = if self.fast_codegen
-                        && !self.single_lane
-                        && !self.in_lifted_callback
-                        && self.exec_always_active
-                    {
-                        // EXEC is guaranteed unmodified from its initial launch mask, so the
-                        // lowest active invocation matches `OpGroupNonUniformBroadcastFirst`
-                        // (lowers to a single `v_readfirstlane_b32` with an SGPR result).
-                        let r = self.id();
-                        self.body.push(inst(
-                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
-                            &[self.ty_u32, r, c_sg, val],
-                        ));
-                        r
-                    } else {
-                        // Exact lowest active lane in EXEC via FindILsb, guarding EXEC == 0 -> lane 0
-                        let lo = self.load_exec_u32();
-                        let c0 = self.const_u32(0);
-                        let lo_nz = self.id();
-                        self.body
-                            .push(inst(OP_I_NOT_EQUAL, &[self.ty_bool, lo_nz, lo, c0]));
-                        let lsb_lo = self.id();
-                        self.body.push(inst(
-                            OP_EXT_INST,
-                            &[self.ty_u32, lsb_lo, self.glsl_ext, GLSL_FIND_ILSB, lo],
-                        ));
-                        let first_lane = if self.wave32 {
-                            let sel = self.id();
-                            self.body.push(inst(
-                                OP_SELECT,
-                                &[self.ty_u32, sel, lo_nz, lsb_lo, c0],
-                            ));
-                            sel
-                        } else {
-                            let hi = if self.split_u32_masks() {
-                                self.load_var_u32(self.var_exec_hi)
-                            } else {
-                                let exec = self.load_exec_u64();
-                                self.u64_hi(exec)
-                            };
-                            let c32 = self.const_u32(32);
-                            let hi_nz = self.id();
-                            self.body
-                                .push(inst(OP_I_NOT_EQUAL, &[self.ty_bool, hi_nz, hi, c0]));
-                            let lsb_hi = self.id();
-                            self.body.push(inst(
-                                OP_EXT_INST,
-                                &[self.ty_u32, lsb_hi, self.glsl_ext, GLSL_FIND_ILSB, hi],
-                            ));
-                            let hi_lane_raw = self.id();
-                            self.body
-                                .push(inst(OP_I_ADD, &[self.ty_u32, hi_lane_raw, lsb_hi, c32]));
-                            let hi_lane = self.id();
-                            self.body.push(inst(
-                                OP_SELECT,
-                                &[self.ty_u32, hi_lane, hi_nz, hi_lane_raw, c0],
-                            ));
-                            let sel = self.id();
-                            self.body.push(inst(
-                                OP_SELECT,
-                                &[self.ty_u32, sel, lo_nz, lsb_lo, hi_lane],
-                            ));
-                            sel
-                        };
-                        // `first_lane` is computed purely from wave-uniform `EXEC` outside lifted
-                        // RT callbacks, so `OpGroupNonUniformBroadcast` preserves subgroup
-                        // uniformity (lowering to `v_readlane_b32 sDst, vVal, sFirstLane`).
-                        let op_bc = if self.fast_codegen
-                            && !self.single_lane
-                            && !self.in_lifted_callback
-                        {
-                            OP_GROUP_NON_UNIFORM_BROADCAST
-                        } else {
-                            OP_GROUP_NON_UNIFORM_SHUFFLE
-                        };
-                        let r = self.id();
-                        self.body.push(inst(
-                            op_bc,
-                            &[self.ty_u32, r, c_sg, val, first_lane],
-                        ));
-                        r
-                    };
+                    let res = self.readfirstlane(val);
                     self.write_sgpr(vdst, res);
                 }
                 _ => {
@@ -4306,25 +3943,7 @@ impl SpvBuilder {
                 let c = self.read_operand_u32(src2);
                 match op {
                     VectorAlu3Op::ReadLaneB32 => {
-                        let c_mask = self.const_u32(if self.wave32 { 31 } else { 63 });
-                        let lane = self.id();
-                        self.body
-                            .push(inst(OP_BITWISE_AND, &[self.ty_u32, lane, b, c_mask]));
-                        let c_sg = self.const_u32(SCOPE_SUBGROUP);
-                        let op_bc = if self.fast_codegen
-                            && !self.single_lane
-                            && !self.in_lifted_callback
-                            && !matches!(src1, Operand::Vgpr(_))
-                        {
-                            OP_GROUP_NON_UNIFORM_BROADCAST
-                        } else {
-                            OP_GROUP_NON_UNIFORM_SHUFFLE
-                        };
-                        let res = self.id();
-                        self.body.push(inst(
-                            op_bc,
-                            &[self.ty_u32, res, c_sg, a, lane],
-                        ));
+                        let res = self.readlane(a, b, !matches!(src1, Operand::Vgpr(_)));
                         self.write_sgpr(vdst, res);
                     }
                     VectorAlu3Op::MulLoU32 => {
@@ -4510,16 +4129,7 @@ impl SpvBuilder {
                     // Must execute OpGroupNonUniformShuffle in uniform control flow (outside EXEC branch)
                     // so inactive lanes still supply their VGPR data; mask target lane with & 63.
                     let val = self.read_vgpr(data0);
-                    let c63 = self.const_u32(63);
-                    let lane = self.id();
-                    self.body
-                        .push(inst(OP_BITWISE_AND, &[self.ty_u32, lane, dw_idx, c63]));
-                    let c_sg = self.const_u32(SCOPE_SUBGROUP);
-                    let res = self.id();
-                    self.body.push(inst(
-                        OP_GROUP_NON_UNIFORM_SHUFFLE,
-                        &[self.ty_u32, res, c_sg, val, lane],
-                    ));
+                    let res = self.bpermute(val, dw_idx);
                     self.write_vgpr_masked(vdst, res);
                     return Ok(());
                 }
@@ -4890,246 +4500,6 @@ impl SpvBuilder {
         let c1 = self.const_f32(1.0);
         let cl = self.glsl(self.ty_f32, GLSL_NCLAMP, &[f, c0, c1]);
         self.bitcast_u32(cl)
-    }
-
-    /// Mask a 64-bit EXEC value to the active wave width: in Wave32 mode, hardware `EXEC_HI`
-    /// is hardwired to 0, so `_b64` `saveexec`/`wrexec` writes 0 cleanly to `sdst + 1` and
-    /// never pollutes `EXEC_HI` or `SCC` with upper bits.
-    fn mask_exec_for_wave(&mut self, mask64: u32) -> u32 {
-        if self.wave32 {
-            let lo = self.u64_lo(mask64);
-            self.zext64(lo)
-        } else {
-            mask64
-        }
-    }
-
-    fn load_exec_effective(&mut self) -> u32 {
-        let exec = self.load_exec_u64();
-        self.mask_exec_for_wave(exec)
-    }
-
-    /// Lane mask operand (SGPR pair / VCC / EXEC in wave64, a single SGPR in wave32).
-    fn read_lane_mask(&mut self, op: Operand) -> u32 {
-        if self.wave32 {
-            let lo = self.read_operand_u32(op);
-            self.zext64(lo)
-        } else {
-            self.read_operand_u64(op)
-        }
-    }
-
-    fn write_lane_mask(&mut self, dst: ScalarDst, mask64: u32) {
-        if self.wave32 {
-            let lo = self.u64_lo(mask64);
-            self.write_sdst_u32(dst, lo);
-        } else {
-            self.write_sdst_u64(dst, mask64);
-        }
-    }
-
-    /// Pure 32-bit lane-bit test for Wave32 masks (`((mask32 >> lane_id) & 1) != 0`), avoiding
-    /// all `u64` / `OpUConvert` round-trips.
-    pub(super) fn lane_bit_u32(&mut self, mask32: u32) -> u32 {
-        if self.fast_codegen && self.single_lane {
-            let bit = self.u32_and_const(mask32, 1);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-        } else if self.fast_codegen && self.lifted_bvh64_by_block.is_empty() {
-            self.require_cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-            let c0 = self.const_u32(0);
-            let vec = self.id();
-            self.body.push(inst(
-                OP_COMPOSITE_CONSTRUCT,
-                &[self.ty_v4u32, vec, mask32, c0, c0, c0],
-            ));
-            let c_sg = self.const_u32(SCOPE_SUBGROUP);
-            let r = self.id();
-            self.body.push(inst(
-                OP_GROUP_NON_UNIFORM_INVERSE_BALLOT,
-                &[self.ty_bool, r, c_sg, vec],
-            ));
-            r
-        } else {
-            let shifted = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, mask32, self.val_lane_id);
-            let bit = self.u32_and_const(shifted, 1);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-        }
-    }
-
-    /// Test this lane's bit in lane-mask operand `op` (pure `ty_u32` in `split_u32_masks()`).
-    pub(super) fn emit_lane_mask_bit(&mut self, op: Operand) -> u32 {
-        if self.u32_masks() {
-            let m32 = self.read_operand_u32(op);
-            self.lane_bit_u32(m32)
-        } else if self.split_u32_masks() {
-            let (lo, hi) = self.read_scalar64_pair(op);
-            self.lane_bit_pair(lo, hi)
-        } else {
-            let m64 = self.read_lane_mask(op);
-            self.lane_bit(m64)
-        }
-    }
-
-    /// Whether this invocation's bit is set in a 64-bit lane mask given as `(lo, hi)` `ty_u32`
-    /// halves, with zero `u64` / `OpUConvert` round-trips.
-    pub(super) fn lane_bit_pair(&mut self, lo: u32, hi: u32) -> u32 {
-        if self.fast_codegen && self.single_lane {
-            let bit = self.u32_and_const(lo, 1);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-        } else if self.wave32 {
-            self.lane_bit_u32(lo)
-        } else if self.fast_codegen && self.val_lane_bit_mask != 0 {
-            let word = self.select(self.ty_u32, self.val_lane_in_hi, hi, lo);
-            let masked = self.op2(OP_BITWISE_AND, self.ty_u32, word, self.val_lane_bit_mask);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, masked, c0)
-        } else {
-            let mask64 = self.pack_u64(lo, hi);
-            self.lane_bit(mask64)
-        }
-    }
-
-    /// 32-bit ballot of `pred` over the subgroup (low dword only, zero `pack_u64`/`OpUConvert`).
-    pub(super) fn ballot_mask_u32(&mut self, pred: u32) -> u32 {
-        let c_sg = self.const_u32(SCOPE_SUBGROUP);
-        let ballot = self.id();
-        self.body.push(inst(
-            OP_GROUP_NON_UNIFORM_BALLOT,
-            &[self.ty_v4u32, ballot, c_sg, pred],
-        ));
-        let lo = self.id();
-        self.body
-            .push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_u32, lo, ballot, 0]));
-        lo
-    }
-
-    /// 64-bit ballot of `pred` over the subgroup returned as `(lo, hi)` `ty_u32` halves
-    /// (upper 32 bits zero in wave32), with zero `OpUConvert`.
-    pub(super) fn ballot_mask_pair(&mut self, pred: u32) -> (u32, u32) {
-        let c_sg = self.const_u32(SCOPE_SUBGROUP);
-        let ballot = self.id();
-        self.body.push(inst(
-            OP_GROUP_NON_UNIFORM_BALLOT,
-            &[self.ty_v4u32, ballot, c_sg, pred],
-        ));
-        let lo = self.id();
-        self.body
-            .push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_u32, lo, ballot, 0]));
-        let hi = if self.wave32 {
-            self.const_u32(0)
-        } else {
-            let h = self.id();
-            self.body
-                .push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_u32, h, ballot, 1]));
-            h
-        };
-        (lo, hi)
-    }
-
-    /// Ballot `pred` across the subgroup and write the lane mask to `dst` (pure `ty_u32` in
-    /// `split_u32_masks()`, zero `pack_u64`/`OpUConvert`).
-    pub(super) fn emit_ballot_to_dst(&mut self, dst: ScalarDst, pred: u32) {
-        if self.u32_masks() {
-            let m32 = self.ballot_mask_u32(pred);
-            self.write_sdst_u32(dst, m32);
-        } else if self.split_u32_masks() {
-            let (lo, hi) = self.ballot_mask_pair(pred);
-            self.write_scalar64_pair(dst, lo, hi);
-        } else {
-            let m64 = self.ballot_mask(pred);
-            self.write_lane_mask(dst, m64);
-        }
-    }
-
-    /// Whether this invocation's bit is set in a 64-bit lane mask.
-    ///
-    /// Under `fast_codegen`:
-    /// - Single-lane graphics stages test bit 0 of the low dword directly.
-    /// - Wave32 multi-lane stages without lifted HW-RT loops use `OpGroupNonUniformInverseBallot`
-    ///   (subgroup-uniform mask, eliminating VALU shifts and 64-bit compares); shaders with lifted
-    ///   HW-RT loops fall back to an exact per-lane 32-bit shift since callback/post-loop masks
-    ///   can diverge across invocations.
-    /// - Wave64 multi-lane stages select the low/high 32-bit half using the entry-hoisted
-    ///   `val_lane_in_hi` / `val_lane_bit_mask` pair (pure 32-bit VALU, avoiding both
-    ///   `v_lshrrev_b64` and LLPC's Wave64 `InverseBallot` divergence).
-    fn lane_bit(&mut self, mask64: u32) -> u32 {
-        if self.fast_codegen && self.single_lane {
-            let lo = self.u64_lo(mask64);
-            let bit = self.u32_and_const(lo, 1);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-        } else if self.fast_codegen && self.wave32 && self.lifted_bvh64_by_block.is_empty() {
-            self.require_cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-            let lo = self.u64_lo(mask64);
-            let c0 = self.const_u32(0);
-            let vec = self.id();
-            self.body.push(inst(
-                OP_COMPOSITE_CONSTRUCT,
-                &[self.ty_v4u32, vec, lo, c0, c0, c0],
-            ));
-            let c_sg = self.const_u32(SCOPE_SUBGROUP);
-            let r = self.id();
-            self.body.push(inst(
-                OP_GROUP_NON_UNIFORM_INVERSE_BALLOT,
-                &[self.ty_bool, r, c_sg, vec],
-            ));
-            r
-        } else if self.fast_codegen && self.wave32 {
-            let lo = self.u64_lo(mask64);
-            let shifted = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, lo, self.val_lane_id);
-            let bit = self.u32_and_const(shifted, 1);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-        } else if self.fast_codegen && self.val_lane_bit_mask != 0 {
-            let lo = self.u64_lo(mask64);
-            let hi = self.u64_hi(mask64);
-            let word = self.select(self.ty_u32, self.val_lane_in_hi, hi, lo);
-            let masked = self.op2(OP_BITWISE_AND, self.ty_u32, word, self.val_lane_bit_mask);
-            let c0 = self.const_u32(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, masked, c0)
-        } else {
-            let lane64 = self.zext64(self.val_lane_id);
-            let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u64, mask64, lane64);
-            let c1 = self.const_u64(1);
-            let bit = self.op2(OP_BITWISE_AND, self.ty_u64, sh, c1);
-            let c0 = self.const_u64(0);
-            self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-        }
-    }
-
-    /// 64-bit ballot of `pred` over the subgroup (upper 32 bits zero in wave32).
-    fn ballot_mask(&mut self, pred: u32) -> u32 {
-        let c_sg = self.const_u32(SCOPE_SUBGROUP);
-        let ballot = self.id();
-        self.body.push(inst(
-            OP_GROUP_NON_UNIFORM_BALLOT,
-            &[self.ty_v4u32, ballot, c_sg, pred],
-        ));
-        let lo = self.id();
-        self.body
-            .push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_u32, lo, ballot, 0]));
-        let hi = if self.wave32 {
-            self.const_u32(0)
-        } else {
-            let h = self.id();
-            self.body
-                .push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_u32, h, ballot, 1]));
-            h
-        };
-        self.pack_u64(lo, hi)
-    }
-
-    fn shuffle(&mut self, val: u32, lane: u32) -> u32 {
-        let c_sg = self.const_u32(SCOPE_SUBGROUP);
-        let r = self.id();
-        self.body.push(inst(
-            OP_GROUP_NON_UNIFORM_SHUFFLE,
-            &[self.ty_u32, r, c_sg, val, lane],
-        ));
-        r
     }
 
     fn sdst_operand(dst: ScalarDst) -> Option<Operand> {
@@ -6113,7 +5483,7 @@ impl SpvBuilder {
                 self.write_sdst_u32(sdst, r);
             }
             ScalarAlu1Op::CmovB64 => {
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let (a_lo, a_hi) = self.read_scalar64_pair(src0);
                     let (old_lo, old_hi) = self.read_sdst_pair(sdst);
                     let scc = self.scc_is_set();
@@ -6143,7 +5513,7 @@ impl SpvBuilder {
                 self.write_sdst_u32(sdst, r);
             }
             ScalarAlu1Op::Ff1I32B64 => {
-                let (lo, hi) = if self.split_u32_masks() && !self.wave32 {
+                let (lo, hi) = if self.pair_u32_masks() {
                     self.read_scalar64_pair(src0)
                 } else {
                     let v = self.read_operand_u64(src0);
@@ -6187,7 +5557,7 @@ impl SpvBuilder {
                 }
             }
             ScalarAlu1Op::AndN2SaveExecB64 | ScalarAlu1Op::XorSaveExecB64 => {
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let (old_lo, old_hi) = self.load_exec_pair();
                     let (src_lo, src_hi) = self.read_scalar64_pair(src0);
                     self.write_scalar64_pair(sdst, old_lo, old_hi);
@@ -6227,7 +5597,7 @@ impl SpvBuilder {
             // (`CompileOptions::code_va`), which only the runtime knows.
             ScalarAlu1Op::GetPcB64 if self.opts.code_va.is_some() => {
                 let va = self.opts.code_va.unwrap_or(0) + pc_bytes as u64 + 4;
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let lo = self.const_u32(va as u32);
                     let hi = self.const_u32((va >> 32) as u32);
                     self.write_scalar64_pair(sdst, lo, hi);
@@ -6250,7 +5620,7 @@ impl SpvBuilder {
         use ScalarAlu2Op::*;
         match op {
             Andn2B64 | Orn2B64 | NandB64 | NorB64 | XnorB64 => {
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let (a_lo, a_hi) = self.read_scalar64_pair(src0);
                     let (b_lo, b_hi) = self.read_scalar64_pair(src1);
                     let apply = |s: &mut Self, a: u32, b: u32| match op {
@@ -6528,31 +5898,7 @@ impl SpvBuilder {
         let r = if fi {
             shuffled
         } else {
-            let src_active = if self.u32_masks() {
-                let exec32 = self.load_exec_u32();
-                let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, exec32, src_lane);
-                let bit = self.u32_and_const(sh, 1);
-                let c0 = self.const_u32(0);
-                self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-            } else if self.split_u32_masks() {
-                let (lo, hi) = self.load_exec_pair();
-                let c32 = self.const_u32(32);
-                let in_hi = self.op2(OP_U_GREATER_THAN_EQUAL, self.ty_bool, src_lane, c32);
-                let word = self.select(self.ty_u32, in_hi, hi, lo);
-                let bit_pos = self.u32_and_const(src_lane, 31);
-                let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, word, bit_pos);
-                let bit = self.u32_and_const(sh, 1);
-                let c0 = self.const_u32(0);
-                self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-            } else {
-                let exec = self.load_exec_u64();
-                let src64 = self.zext64(src_lane);
-                let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u64, exec, src64);
-                let c1 = self.const_u64(1);
-                let bit = self.op2(OP_BITWISE_AND, self.ty_u64, sh, c1);
-                let c0 = self.const_u64(0);
-                self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-            };
+            let src_active = self.exec_lane_bit_at(src_lane);
             let fallback = if bound_ctrl {
                 self.const_u32(0)
             } else {
@@ -7013,35 +6359,7 @@ impl SpvBuilder {
             }
         }
         if let Some(s) = abi.workgroup_info_sgpr() {
-            // {first_wave[31], index of this wave in the group, waves_in_group[5:0]}.
-            // The wave index sits where the title's programs extract it (m6 p3k2, read off
-            // their code): wave64 programs mask [11:6] (`s_and_b32 s, info, 0xfc0`, the
-            // index times 64), wave32 programs take [24:20] (`s_bfe_u32` offset 20 width 5,
-            // then `<< 5`). They add `v_mbcnt_lo` to it for the flat thread index that fills
-            // the LDS tile; with the field left 0 every wave filled the entries of wave 0.
-            let [lx, ly, lz] = self.opts.local_size;
-            let waves = (lx * ly * lz).div_ceil(abi.wave_size()) & 0x3F;
-            let x = extract(self, lid_vec, 0);
-            let y = extract(self, lid_vec, 1);
-            let z = extract(self, lid_vec, 2);
-            let c_lx = self.const_u32(lx);
-            let c_lxy = self.const_u32(lx * ly);
-            let yo = self.op2(OP_I_MUL, self.ty_u32, y, c_lx);
-            let zo = self.op2(OP_I_MUL, self.ty_u32, z, c_lxy);
-            let xy = self.op2(OP_I_ADD, self.ty_u32, x, yo);
-            let linear = self.op2(OP_I_ADD, self.ty_u32, xy, zo);
-            let c_ws = self.const_u32(abi.wave_size());
-            let first = self.op2(OP_U_LESS_THAN, self.ty_bool, linear, c_ws);
-            let c_first = self.const_u32(0x8000_0000 | waves);
-            let c_rest = self.const_u32(waves);
-            let base = self.select(self.ty_u32, first, c_first, c_rest);
-            let (field_shift, field_mask) = if abi.wave32 { (20, 0x1F) } else { (6, 0x3F) };
-            let c_log = self.const_u32(abi.wave_size().trailing_zeros());
-            let wave = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, linear, c_log);
-            let wave = self.u32_and_const(wave, field_mask);
-            let c_shift = self.const_u32(field_shift);
-            let field = self.op2(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, wave, c_shift);
-            let info = self.op2(OP_BITWISE_OR, self.ty_u32, base, field);
+            let info = self.guest_workgroup_info(abi, lid_vec);
             self.write_sgpr(s, info);
         }
         for k in 0..abi.workitem_id_vgprs() {
@@ -7155,14 +6473,7 @@ impl SpvBuilder {
             self.vgpr_vars.insert(vreg, v);
             self.var_to_vgpr.insert(v, vreg);
         }
-        if self.split_u32_masks() {
-            self.var_exec = self.alloc_func_u32();
-            if !self.wave32 {
-                self.var_exec_hi = self.alloc_func_u32();
-            }
-        } else {
-            self.var_exec = self.alloc_func_u64();
-        }
+        self.alloc_exec_vars();
         let has_hw_rt_lift = !self.lifted_bvh64_by_block.is_empty();
         self.exec_always_active = self.fast_codegen
             && !self.quad_mode
@@ -7212,10 +6523,8 @@ impl SpvBuilder {
         let c0_64 = self.const_u64(0);
         let c_all_lanes = self.const_u64(if self.single_lane {
             1
-        } else if self.wave32 {
-            0xFFFF_FFFF
         } else {
-            u64::MAX
+            self.geom.full_wave_exec()
         });
 
         // Forward definite-assignment pass: omit entry zero-init for SGPRs, promoted spill
@@ -7227,7 +6536,7 @@ impl SpvBuilder {
         {
             compute_def_assigned_entry(
                 ir,
-                self.wave32,
+                self.geom,
                 self.exec_always_active,
                 &self.spill_only_vgprs,
             )
@@ -7247,44 +6556,8 @@ impl SpvBuilder {
             }
         }
         self.init_spill_shadows(&def_assigned.spill_slots);
-        // R7: a quad-mode fragment starts with helpers disabled, as the hardware does.
-        // Multi-lane compute starts with the subgroup's real active-lane mask (so partial waves
-        // such as [1, 1, 1] or [16, 1, 1] do not set non-existent EXEC bits).
-        let (exec0, exec0_hi) = if self.u32_masks() {
-            let lo = if self.quad_mode {
-                let e64 = self.pixel_initial_exec();
-                self.u64_lo(e64)
-            } else if self.stage == ShaderStage::Compute {
-                let t = self.const_true;
-                self.ballot_mask_u32(t)
-            } else {
-                self.const_u32(if self.single_lane { 1 } else { 0xFFFF_FFFF })
-            };
-            (lo, 0)
-        } else if self.split_u32_masks() {
-            if self.quad_mode {
-                let e64 = self.pixel_initial_exec();
-                (self.u64_lo(e64), c0)
-            } else if self.stage == ShaderStage::Compute {
-                let t = self.const_true;
-                self.ballot_mask_pair(t)
-            } else {
-                let lo = self.const_u32(if self.single_lane { 1 } else { u32::MAX });
-                let hi = self.const_u32(if self.single_lane { 0 } else { u32::MAX });
-                (lo, hi)
-            }
-        } else if self.quad_mode {
-            (self.pixel_initial_exec(), 0)
-        } else if self.stage == ShaderStage::Compute {
-            let t = self.const_true;
-            (self.ballot_mask(t), 0)
-        } else {
-            (c_all_lanes, 0)
-        };
-        self.store_var(self.var_exec, exec0);
-        if self.split_u32_masks() && !self.wave32 {
-            self.store_var(self.var_exec_hi, exec0_hi);
-        }
+        let (exec0, exec0_hi) = self.initial_exec(c0, c_all_lanes);
+        self.store_initial_exec(exec0, exec0_hi);
         if self.split_u32_masks() {
             self.store_var(self.var_vcc, c0);
             self.store_var(self.var_vcc_hi, c0);
@@ -7323,20 +6596,7 @@ impl SpvBuilder {
             self.body
                 .push(inst(OP_LOAD, &[self.ty_u32, sg_size, self.var_sg_size]));
 
-            self.val_lane_id = self.id();
-            self.body.push(inst(
-                OP_LOAD,
-                &[self.ty_u32, self.val_lane_id, self.var_sg_lid],
-            ));
-            if self.fast_codegen && !self.wave32 {
-                let c1 = self.const_u32(1);
-                let c32 = self.const_u32(32);
-                let bit_pos = self.u32_and_const(self.val_lane_id, 31);
-                self.val_lane_bit_mask =
-                    self.op2(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, c1, bit_pos);
-                self.val_lane_in_hi =
-                    self.op2(OP_U_GREATER_THAN_EQUAL, self.ty_bool, self.val_lane_id, c32);
-            }
+            self.emit_guest_lane_id();
         } else {
             // One lane per vertex / fragment invocation.
             self.val_lane_id = c0;
@@ -7344,13 +6604,7 @@ impl SpvBuilder {
         }
         if self.var_lane_active != 0 {
             if self.quad_mode {
-                let a0 = if self.u32_masks() {
-                    self.lane_bit_u32(exec0)
-                } else if self.split_u32_masks() {
-                    self.lane_bit_pair(exec0, exec0_hi)
-                } else {
-                    self.compute_lane_active_from_exec(exec0)
-                };
+                let a0 = self.initial_lane_active(exec0, exec0_hi);
                 self.store_var(self.var_lane_active, a0);
             } else {
                 self.store_var(self.var_lane_active, self.const_true);
@@ -7421,7 +6675,7 @@ impl SpvBuilder {
 
         self.probe_begin(wg_vec, lid_vec); // @probe
         if self.block_sgpr_consts.is_empty() {
-            self.block_sgpr_consts = compute_block_sgpr_consts(ir, self.wave32);
+            self.block_sgpr_consts = compute_block_sgpr_consts(ir, self.geom.guest_wave32());
         }
         let structure = crate::cfg::analyze(&ir.blocks);
         self.cfg_class = structure.class;
@@ -7574,6 +6828,7 @@ impl SpvBuilder {
                 let done = self.op2(OP_LOGICAL_OR, self.ty_bool, pc_done, timed_out);
                 let not_done = self.op1(OP_LOGICAL_NOT, self.ty_bool, done);
                 let leave = self.emit_phase_vote(not_done);
+                self.emit_direct_mesh_setup_after_vote(leave);
                 let lbl_stay = self.id();
                 self.body.push(inst(OP_SELECTION_MERGE, &[lbl_stay, 0]));
                 self.body.push(inst(OP_BRANCH_CONDITIONAL, &[leave, lbl_outer_exit, lbl_stay]));
@@ -7707,10 +6962,10 @@ pub fn try_emit_module_with_resources(
     ir: &IrModule,
     opts: &CompileOptions,
 ) -> Result<(Vec<u32>, Vec<ResourceBinding>), EmitError> {
-    try_emit_module_full(ir, opts).map(|m| (m.spirv, m.resources))
+    try_emit_module_narrowed(ir, opts, None).map(|m| (m.spirv, m.resources))
 }
 
-/// Everything [`try_emit_module_full`] produces for one shader.
+/// Everything [`try_emit_module_narrowed`] produces for one shader.
 #[derive(Debug, Clone)]
 pub struct EmittedModule {
     pub spirv: Vec<u32>,
@@ -7728,14 +6983,26 @@ pub struct EmittedModule {
     pub ps_w32_disagreement: Option<(bool, bool)>,
     /// Whether the emitted module uses `SPV_KHR_ray_query` (either legacy M1 or lifted `Bvh64`).
     pub uses_ray_query: bool,
+    /// Lowered with the `Narrowed64on32` wave geometry (a guest Wave64 compute program on
+    /// 32-lane subgroups).
+    pub narrowed: bool,
+    /// `requiredSubgroupSize` of the module's pipeline stage (`WaveGeometry::required_subgroup_size`).
+    pub subgroup_size: u32,
 }
 
-/// [`try_emit_module_with_resources`] plus the immediate samplers the shader uses.
-pub fn try_emit_module_full(
+/// [`try_emit_module_with_resources`] plus everything else the compiler reports
+/// ([`EmittedModule`]), optionally as a Wave32-narrowed module (M7-V3 Wave32 Narrowing, the
+/// `Narrowed64on32` wave geometry, `emit/wave.rs`). `narrow_masked_zero_tests` is
+/// `Some(&report.masked_zero_tests)` of an `Ok` [`hamlet_ir::NarrowReport`] when the switch is
+/// on. `WaveGeometry::select` decides whether it applies: compute only, and no lifted HW-RT
+/// loops. [`EmittedModule::narrowed`] says which geometry was used.
+pub fn try_emit_module_narrowed(
     ir: &IrModule,
     opts: &CompileOptions,
+    narrow_masked_zero_tests: Option<&BTreeSet<u32>>,
 ) -> Result<EmittedModule, EmitError> {
-    let lifted = if opts.abi.map_or(ShaderStage::Compute, |a| a.stage) == ShaderStage::Compute {
+    let stage = opts.abi.map_or(ShaderStage::Compute, |a| a.stage);
+    let lifted = if stage == ShaderStage::Compute {
         ray_query_lift::analyze_bvh_loops(ir)
     } else {
         Vec::new()
@@ -7747,22 +7014,29 @@ pub fn try_emit_module_full(
         rewritten_ir = ray_query_lift::rewrite_ir_for_lifted_loops(ir, &lifted);
         &rewritten_ir
     };
-    let mut b = SpvBuilder::new_with_lifted(active_ir, ir, opts, lifted);
+    let mut b = SpvBuilder::new_with_lifted(active_ir, ir, opts, lifted, narrow_masked_zero_tests);
     b.emit_main(active_ir)?;
     let resources = b.res.bindings();
     let inline_samplers = b.res.inline_samplers();
     let cfg_class = b.cfg_class;
-    let wave32 = b.wave32;
+    let wave32 = b.geom.guest_wave32();
     let ps_w32_disagreement = b.ps_w32_disagreement;
     let uses_ray_query = uses_vulkan_ray_query(active_ir) || !b.lifted_bvh64_by_block.is_empty();
+    let narrowed = b.geom == WaveGeometry::Narrowed64on32;
+    let subgroup_size = b.geom.required_subgroup_size(stage);
+    let spirv = b.finish();
+    #[cfg(test)]
+    crate::module_record::record(ir, opts, narrowed, &spirv);
     Ok(EmittedModule {
-        spirv: b.finish(),
+        spirv,
         resources,
         inline_samplers,
         cfg_class,
         wave32,
         ps_w32_disagreement,
         uses_ray_query,
+        narrowed,
+        subgroup_size,
     })
 }
 
@@ -8183,32 +7457,7 @@ impl SpvBuilder {
                 } else {
                     OP_I_NOT_EQUAL
                 };
-                if self.wave32 {
-                    let lo = if is_vcc {
-                        self.load_vcc_u32()
-                    } else {
-                        self.load_exec_u32()
-                    };
-                    let c0 = self.const_u32(0);
-                    self.op2(op_cmp, self.ty_bool, lo, c0)
-                } else if self.split_u32_masks() {
-                    let (lo, hi) = if is_vcc {
-                        self.load_vcc_pair()
-                    } else {
-                        self.load_exec_pair()
-                    };
-                    let both = self.op2(OP_BITWISE_OR, self.ty_u32, lo, hi);
-                    let c0 = self.const_u32(0);
-                    self.op2(op_cmp, self.ty_bool, both, c0)
-                } else {
-                    let mask = if is_vcc {
-                        self.load_vcc_u64()
-                    } else {
-                        self.load_exec_u64()
-                    };
-                    let c0 = self.const_u64(0);
-                    self.op2(op_cmp, self.ty_bool, mask, c0)
-                }
+                self.mask_reg_cmp_zero(is_vcc, op_cmp)
             }
         }
     }
@@ -8244,7 +7493,7 @@ impl SpvBuilder {
         let saved_prefetched = std::mem::take(&mut self.bb_smem_prefetched);
         let saved_idx = self.cur_inst_idx.take();
         if do_mem_hoist {
-            self.bb_smem_plan = plan_bb_smem_segments(&bb.insts, self.wave32, &self.loop_smem_bases);
+            self.bb_smem_plan = plan_bb_smem_segments(&bb.insts, self.geom.guest_wave32(), &self.loop_smem_bases);
         }
         let res = self.emit_block_insts_inner(
             bb,
@@ -8459,7 +7708,7 @@ impl SpvBuilder {
                     self.flush_and_invalidate_ssa();
                     self.emit_smem_burst(i, adv, &burst);
                     for k in i..i + adv {
-                        exec_state = structured::step_exec_full_state(exec_state, &insts[k].op, self.wave32);
+                        exec_state = structured::step_exec_full_state(exec_state, &insts[k].op, self.geom.guest_wave32());
                     }
                     if ssa_eligible {
                         self.enable_ssa();
@@ -8474,7 +7723,7 @@ impl SpvBuilder {
                     self.emit_mubuf_load_cluster(mkey.srsrc, mkey.soffset, mkey.offen, mkey.idxen, mkey.vaddr, &mloads);
                     self.exec_always_active = saved;
                     for k in i..i + adv {
-                        exec_state = structured::step_exec_full_state(exec_state, &insts[k].op, self.wave32);
+                        exec_state = structured::step_exec_full_state(exec_state, &insts[k].op, self.geom.guest_wave32());
                     }
                     if ssa_eligible {
                         self.enable_ssa();
@@ -8502,7 +7751,7 @@ impl SpvBuilder {
                         self.abort_ssa();
                         return r.map(|()| terminated_pc);
                     }
-                    exec_state = structured::step_exec_full_state(exec_state, &d.op, self.wave32);
+                    exec_state = structured::step_exec_full_state(exec_state, &d.op, self.geom.guest_wave32());
                     if may_branch && ssa_eligible {
                         self.enable_ssa();
                     }
@@ -8521,7 +7770,7 @@ impl SpvBuilder {
                 self.flush_and_invalidate_ssa();
                 self.emit_smem_burst(i, adv, &burst);
                 for k in i..i + adv {
-                    exec_state = structured::step_exec_full_state(exec_state, &insts[k].op, self.wave32);
+                    exec_state = structured::step_exec_full_state(exec_state, &insts[k].op, self.geom.guest_wave32());
                 }
                 if ssa_eligible {
                     self.enable_ssa();
@@ -8558,7 +7807,7 @@ impl SpvBuilder {
                         committed_end = end;
                     } else if self.is_noop_inst(op) {
                         end += 1;
-                    } else if !valu_reads_scc && is_hoistable_pure_salu(op, valu_read_sgprs, self.wave32) {
+                    } else if !valu_reads_scc && is_hoistable_pure_salu(op, valu_read_sgprs, self.geom.guest_wave32()) {
                         pending_salu.push(end);
                         end += 1;
                     } else {
@@ -8579,7 +7828,7 @@ impl SpvBuilder {
                             self.abort_ssa();
                             return r.map(|()| terminated_pc);
                         }
-                        exec_state = structured::step_exec_full_state(exec_state, &sd.op, self.wave32);
+                        exec_state = structured::step_exec_full_state(exec_state, &sd.op, self.geom.guest_wave32());
                     }
                     let active = self.emit_lane_active();
                     self.flush_and_invalidate_ssa();
@@ -8626,7 +7875,7 @@ impl SpvBuilder {
                         }
                         self.cur_inst_idx = Some(j);
                         let r = self.emit_inst(d.pc_bytes, &d.op, bb.fallthrough, bb.branch_target, is_multi_block);
-                        exec_state = structured::step_exec_full_state(exec_state, &d.op, self.wave32);
+                        exec_state = structured::step_exec_full_state(exec_state, &d.op, self.geom.guest_wave32());
                         if r.is_err() {
                             self.exec_always_active = saved;
                             self.abort_ssa();
@@ -8668,7 +7917,7 @@ impl SpvBuilder {
                 self.abort_ssa();
                 return r.map(|()| terminated_pc);
             }
-            exec_state = structured::step_exec_full_state(exec_state, &d.op, self.wave32);
+            exec_state = structured::step_exec_full_state(exec_state, &d.op, self.geom.guest_wave32());
             if may_branch && ssa_eligible {
                 self.enable_ssa();
             }
@@ -9691,7 +8940,7 @@ fn bitset256_set(m: &mut [u64; 4], v: u8) {
 
 fn compute_def_assigned_entry(
     ir: &IrModule,
-    wave32: bool,
+    geom: WaveGeometry,
     exec_always_active: bool,
     spill_only_vgprs: &BTreeSet<u8>,
 ) -> DefAssignedEntry {
@@ -9724,7 +8973,7 @@ fn compute_def_assigned_entry(
         }
         let mut g = 0u128;
         for d in &bb.insts {
-            g |= inst_must_write_sgpr_mask(&d.op, wave32);
+            g |= inst_must_write_sgpr_mask(&d.op, geom.guest_wave32());
         }
         blk_gen_s[b] = g;
     }
@@ -9760,7 +9009,7 @@ fn compute_def_assigned_entry(
         for d in &bb.insts {
             let read = inst_read_sgpr_mask(&d.op);
             needs_init_s |= read & !def;
-            def |= inst_must_write_sgpr_mask(&d.op, wave32);
+            def |= inst_must_write_sgpr_mask(&d.op, geom.guest_wave32());
         }
     }
     let sgpr_mask = all_sgprs & !needs_init_s;
@@ -9770,7 +9019,7 @@ fn compute_def_assigned_entry(
     if !spill_only_vgprs.is_empty() {
         let mut slot_list: Vec<(u8, u32)> = Vec::new();
         let mut slot_idx: HashMap<(u8, u32), usize> = HashMap::new();
-        let lane_mask = if wave32 { 31 } else { 63 };
+        let lane_mask = geom.guest_lane_select_mask();
         let const_k = |op: Operand| -> Option<u32> {
             match op {
                 Operand::InlineInt(i) => Some(i as u32 & lane_mask),

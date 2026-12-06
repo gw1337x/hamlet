@@ -171,7 +171,7 @@ impl ScalarDst {
         })
     }
 
-    pub fn to_code(self) -> u8 {
+    pub const fn to_code(self) -> u8 {
         match self {
             ScalarDst::Sgpr(s) => s,
             ScalarDst::VccLo => 106,

@@ -693,9 +693,49 @@ fn create_shader_module(device: &ash::Device, words: &[u32]) -> Result<vk::Shade
     unsafe { device.create_shader_module(&info, None) }.context("vkCreateShaderModule failed")
 }
 
+/// First stage of a graphics program: a vertex shader or a `MeshEXT` shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FirstStage {
+    Vertex,
+    Mesh(MeshStage),
+}
+
+impl FirstStage {
+    pub fn is_mesh(self) -> bool {
+        matches!(self, Self::Mesh(_))
+    }
+}
+
+/// A `MeshEXT` first stage, as the compiler lowered it. The caller fills it from the compiler,
+/// so this crate holds no copy of the compiler's constants: `local_x` is the module's
+/// work-group X size (`hamlet_ir::MESH_LOCAL_SIZE` for the NGG lowering) and `subgroup_size` is
+/// its `requiredSubgroupSize` (`hamlet_spv::CompiledShader::subgroup_size`; 0 = don't care).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshStage {
+    pub local_x: u32,
+    pub subgroup_size: u32,
+}
+
+/// `stage` running with `requiredSubgroupSize = size` (chained through `info`; 0 = don't care,
+/// nothing chained). Full subgroups are required whenever the work group's X size allows it
+/// (`local_x % size == 0`); otherwise the last subgroup of a work group may be partial.
+fn with_required_subgroup_size<'a>(
+    stage: vk::PipelineShaderStageCreateInfo<'a>,
+    local_x: u32,
+    size: u32,
+    info: &'a mut vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'a>,
+) -> vk::PipelineShaderStageCreateInfo<'a> {
+    if size == 0 {
+        return stage;
+    }
+    *info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(size);
+    let stage = if local_x % size == 0 { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) } else { stage };
+    stage.push_next(info)
+}
+
 /// One compute pipeline from a `hamlet-spv` module (entry `main`, local size baked into the
-/// SPIR-V) through `cache`, against `layout`. The stage runs with
-/// `required_subgroup_size` (the title's wave size, so `s_*_b64 exec` code sees whole waves);
+/// SPIR-V) through `cache`, against `layout`. The stage runs with `required_subgroup_size`
+/// (the compiled artifact's `subgroup_size`, so `s_*_b64 exec` code sees whole guest waves);
 /// full subgroups are required whenever the work group's X size allows it
 /// (`local_x % size == 0`).
 pub(crate) fn create_compute_pipeline(
@@ -707,14 +747,9 @@ pub(crate) fn create_compute_pipeline(
     required_subgroup_size: u32,
 ) -> Result<vk::Pipeline> {
     let entry = c"main";
-    let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(required_subgroup_size);
-    let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(entry);
-    if required_subgroup_size != 0 {
-        if local_x % required_subgroup_size == 0 {
-            stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
-        }
-        stage = stage.push_next(&mut subgroup);
-    }
+    let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(entry);
+    let stage = with_required_subgroup_size(stage, local_x, required_subgroup_size, &mut subgroup);
     let mut ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
     if crate::pipe_stats_active() {
         let mut fl = vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
@@ -916,10 +951,10 @@ pub(crate) fn create_graphics_pipeline(
 }
 
 /// One mesh pipeline (`MeshEXT` + optional fragment) for dynamic rendering with `pass`
-/// attachments: no vertex-input or input-assembly state, the mesh stage runs full subgroups of
-/// 64 (the NGG lowering is one RDNA 2 wave per subgroup), optional subgroup-independent fragment
-/// stages run Wave32 when `fs_wave32` is true and supported, the rest as
-/// [`create_graphics_pipeline`].
+/// attachments: no vertex-input or input-assembly state, the mesh stage requests
+/// `mesh.subgroup_size` (full subgroups whenever `mesh.local_x` allows it), optional
+/// subgroup-independent fragment stages run Wave32 when
+/// `fs_wave32` is true and supported, the rest as [`create_graphics_pipeline`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_mesh_pipeline(
     device: &ash::Device,
@@ -932,19 +967,14 @@ pub(crate) fn create_mesh_pipeline(
     allow_dual_src: bool,
     use_eds: bool,
     fs_wave32: bool,
+    mesh: MeshStage,
 ) -> Result<vk::Pipeline> {
     let eff_state = if use_eds { canonical_eds_state(state) } else { *state };
-    let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(64);
+    let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
     let mut frag_subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
     let mut stages = Vec::with_capacity(2);
-    stages.push(
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::MESH_EXT)
-            .module(ms)
-            .name(ENTRY_MAIN)
-            .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
-            .push_next(&mut subgroup),
-    );
+    let mesh_stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::MESH_EXT).module(ms).name(ENTRY_MAIN);
+    stages.push(with_required_subgroup_size(mesh_stage, mesh.local_x, mesh.subgroup_size, &mut subgroup));
     if let Some(f) = fs {
         let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)

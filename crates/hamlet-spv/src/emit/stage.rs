@@ -757,7 +757,7 @@ impl SpvBuilder {
     /// constant-lane `v_writelane_b32` / `v_readlane_b32` into scalar `Function` variables.
     pub(super) fn scan_single_lane(&mut self, ir: &IrModule) {
         if !self.single_lane {
-            let wave = if self.wave32 { 32 } else { 64 };
+            let wave = self.geom.guest_wave_lanes();
             if self.stage == ShaderStage::Compute {
                 let [lx, ly, lz] = self.opts.local_size;
                 let total = lx.saturating_mul(ly).saturating_mul(lz);
@@ -851,7 +851,7 @@ impl SpvBuilder {
                 // pressure is lower than `ir.used_sgprs.len()`.
                 const MAX_PROMOTED_SPILL_SLOTS: usize = 64;
                 const PEAK_SGPR_HARD_CAP: usize = 104;
-                let peak_live_sgprs = compute_peak_live_sgprs(ir, self.wave32);
+                let peak_live_sgprs = compute_peak_live_sgprs(ir, self.geom.guest_wave32());
                 let mut per_vgpr: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
                 for (v, k) in candidate_slots {
                     if !tainted[v as usize] {
@@ -888,13 +888,10 @@ impl SpvBuilder {
             return;
         }
         let heuristic = detect_single_lane_wave32(ir);
-        if let Some(hw_w32) = self.opts.abi.and_then(|a| a.explicit_wave32) {
-            self.wave32 = hw_w32;
-            if hw_w32 != heuristic {
-                self.ps_w32_disagreement = Some((hw_w32, heuristic));
-            }
-        } else if !self.wave32 && heuristic {
-            self.wave32 = true;
+        let (geom, disagreement) = self.geom.single_lane(self.opts.abi.and_then(|a| a.explicit_wave32), heuristic);
+        self.geom = geom;
+        if disagreement.is_some() {
+            self.ps_w32_disagreement = disagreement;
         }
         for bb in &ir.blocks {
             for (j, d) in bb.insts.iter().enumerate() {

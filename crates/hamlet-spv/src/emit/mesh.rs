@@ -28,10 +28,44 @@
 //!   different numbers of barriers. Counters rotate over three words (see `emit_phase_vote`).
 //! * **Registers at launch:** `s3 = wave id << 24`, `v5 = WorkgroupId.x · 128 + idx`, user
 //!   data `s16 + j` from push-constant user slot `j` (`MESH_USER_SGPR_BASE`).
+//!
+//! **Direct Mesh Export** (M7-V3 spec Decision 4 + amendments A2 / A3; `HAMLET_DIRECT_MESH_EXPORT`,
+//! default on, and a `Direct { alloc_phase: k }` [`hamlet_ir::mesh_export_plan`]) replaces the
+//! buffering:
+//!
+//! * **Set outputs once, uniformly** ([`SpvBuilder::emit_direct_mesh_setup`]). Right after the
+//!   barrier that ends phase `k`, the allocation word is read, sanitized exactly as the staged
+//!   epilogue does, and the module's single static `OpSetMeshOutputsEXT` runs; `nv` / `np` /
+//!   `m0` go to uniform Function variables and `outputs_set` is raised. On the phase loop the
+//!   site sits after the vote under `!outputs_set && (phase == k + 1 || leave)` (the `leave` arm
+//!   covers groups whose waves all finish earlier); on the linear-phases path it follows the
+//!   barrier between phase `k` and `k + 1` unconditionally (the final barrier if there is none).
+//! * **Zero-fill:** right after it, invocation `idx < nv` writes position `(0, 0, 0, 0)`, zero
+//!   clip distances and zero parameters to vertex `idx`, and `idx < np` writes triangle
+//!   `(0, 0, 0)`, cull `false` and layer / viewport 0. Later exports overwrite in program order.
+//! * **Exports** of an active lane store straight to the `MeshEXT` outputs at `idx`, guarded by
+//!   `idx < nv` (vertex targets) or `idx < np` (`prim`), with `nv` / `np` read from the Function
+//!   variables, which hold 0 until the setup ran (so every `Output` store is behind the setup).
+//!   `prim` indices are clamped to `nv - 1` at export time. Component assembly is unchanged.
+//! * **Hoisted allocs (A2):** for a `GS_ALLOC_REQ` the plan counts one phase early
+//!   ([`hamlet_ir::alloc_hoists`]), the guest `s_barrier` before it evaluates the pure SALU
+//!   prefix into fresh SSA values (no SGPR / `m0` / `SCC` write) and publishes the word from
+//!   guest lane 0 ([`SpvBuilder::emit_alloc_word_store`], the same store as `s_sendmsg`), so it
+//!   is visible right after that barrier without an extra barrier. The real `s_sendmsg` of a
+//!   hoisted site then stores nothing (it would write the same value after the read).
+//! * Misc `Layer` / `ViewportIndex` keep their per-vertex Workgroup words and the per-primitive
+//!   resolution in the epilogue, from the raw `exp prim` word kept in a Function variable (as
+//!   the staged lowering does). Mesh `Output` variables must not be read
+//!   (VUID-StandaloneSpirv-MeshEXT-07107), so under diagnostics codegen (`emit_diag`) `buf_pos` /
+//!   `buf_clip` become Function shadows of the written position / clip distances, which
+//!   `HAMLET_MESH_DIAG` reads. No `[vec4; 128]` staging exists.
+//! * No barrier is added (A3): the phase loop keeps its single `OpControlBarrier`, the
+//!   linear-phases path its one barrier per guest phase plus the final one.
 
 use super::*;
-use hamlet_ir::{MESH_LOCAL_SIZE, MESH_USER_SGPR_BASE};
-use hamlet_rdna::ExpTarget;
+use hamlet_ir::{AllocPrefixBinOp, AllocPrefixOp, MESH_LOCAL_SIZE, MESH_USER_SGPR_BASE, MeshExportPlan};
+use hamlet_rdna::{DecodedInst, ExpTarget};
+use std::collections::HashSet;
 
 /// Outer phases at most (a uniform guard: the title needs 3 barriers + 2).
 pub(super) const MAX_MESH_PHASES: u32 = 64;
@@ -88,6 +122,24 @@ pub(super) struct MeshState {
     pub idx: u32,
     /// `bool`: the host asked for the mesh diagnostics report (`diag_bda` bit 0, m6 p3f).
     diag_on: u32,
+    /// Direct Mesh Export lowering (see the module docs); `None` = staged.
+    direct: Option<DirectExport>,
+}
+
+/// State of the Direct Mesh Export lowering of one module.
+#[derive(Default)]
+struct DirectExport {
+    /// The plan's `alloc_phase` `k`: outputs are set after the barrier that ends phase `k`.
+    alloc_phase: u32,
+    /// Guest `s_barrier` pc -> the hoisted alloc prefix to evaluate and publish there (A2).
+    publish_at: HashMap<u32, Vec<DecodedInst>>,
+    /// `s_sendmsg GS_ALLOC_REQ` pcs whose word was already published at the barrier.
+    hoisted_allocs: HashSet<u32>,
+    /// Function `u32` variables: setup ran, sanitized vertex / primitive counts, raw `m0`.
+    outputs_set: u32,
+    nv: u32,
+    np: u32,
+    m0: u32,
 }
 
 /// Mesh diagnostics report (`HAMLET_MESH_DIAG=1`, m6 p3f), u32 offsets from the frame slot's
@@ -289,6 +341,41 @@ impl SpvBuilder {
         self.interface.push(var);
         self.mesh.var_votes = var;
 
+        // Direct Mesh Export: no per-vertex staging buffers (see the module docs).
+        if crate::direct_mesh_export_enabled()
+            && let MeshExportPlan::Direct { alloc_phase } = hamlet_ir::mesh_export_plan(ir)
+        {
+            let mut d = DirectExport { alloc_phase, ..Default::default() };
+            for h in hamlet_ir::alloc_hoists(ir) {
+                d.hoisted_allocs.insert(h.alloc_pc);
+                d.publish_at.insert(h.barrier_pc, h.prefix);
+            }
+            d.outputs_set = self.alloc_func_u32();
+            d.nv = self.alloc_func_u32();
+            d.np = self.alloc_func_u32();
+            d.m0 = self.alloc_func_u32();
+            self.mesh.direct = Some(d);
+            if self.emit_diag {
+                // Function shadows of the written position / clip for the diagnostics report.
+                let ty = self.mesh.ty_ptr_func_v4f32;
+                let shadow = |b: &mut Self| {
+                    let v = b.id();
+                    b.func_vars.push(inst(OP_VARIABLE, &[ty, v, SC_FUNCTION]));
+                    MeshBuf { var: v, is_wg: false }
+                };
+                self.mesh.buf_pos = shadow(self);
+                if clip > 0 {
+                    self.mesh.buf_clip = shadow(self);
+                }
+            }
+            self.mesh.buf_prim = self.alloc_func_u32();
+            self.mesh.did_vtx = self.alloc_func_u32();
+            self.mesh.did_prim = self.alloc_func_u32();
+            self.mesh.at_barrier = self.alloc_func_u32();
+            self.mesh.phase = self.alloc_func_u32();
+            return;
+        }
+
         // Per-vertex export buffers: place in Workgroup LDS (`[vec4; 128]` = 2 KiB each) under
         // `fast_codegen` up to the 32 KiB `maxMeshSharedMemorySize` device limit (also keeping
         // <= 32 KiB per workgroup for 2x mesh CU occupancy on 64 KiB LDS CUs), with automatic
@@ -452,6 +539,12 @@ impl SpvBuilder {
         for v in [self.mesh.buf_prim, self.mesh.did_vtx, self.mesh.did_prim, self.mesh.at_barrier, self.mesh.phase] {
             self.store_var(v, c0);
         }
+        if let Some(d) = &self.mesh.direct {
+            // `nv = np = 0` until the setup ran: the export guards drop every earlier store.
+            for v in [d.outputs_set, d.nv, d.np, d.m0] {
+                self.store_var(v, c0);
+            }
+        }
         if self.mesh.misc_layer {
             let p = self.id();
             self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_wg_word, p, self.mesh.wg_layer, idx]));
@@ -490,7 +583,20 @@ impl SpvBuilder {
         if simm16 & 0xF != 9 {
             return Err(unimplemented(pc_bytes, inst_ref));
         }
+        if self.mesh.direct.as_ref().is_some_and(|d| d.hoisted_allocs.contains(&pc_bytes)) {
+            // Direct export already published this word at the barrier before (A2).
+            return Ok(());
+        }
         let m0 = self.load_var_u32(self.var_m0);
+        self.emit_alloc_word_store(m0);
+        Ok(())
+    }
+
+    /// Store the allocation word `m0` (`prims << 12 | verts`) into the Workgroup word, from guest
+    /// lane 0 of the executing wave: the `s_sendmsg GS_ALLOC_REQ` store and the direct-mode
+    /// publication of a hoisted alloc (A2) share it. Wave32 narrowing (ticket 07) changes which
+    /// lane is guest lane 0 only through `val_lane_id`.
+    pub(super) fn emit_alloc_word_store(&mut self, m0: u32) {
         let c0 = self.const_u32(0);
         let lane0 = self.op2(OP_I_EQUAL, self.ty_bool, self.val_lane_id, c0);
         let lbl_do = self.id();
@@ -502,7 +608,73 @@ impl SpvBuilder {
         self.atomic_store_wg(alloc, m0);
         self.body.push(inst(OP_BRANCH, &[lbl_merge]));
         self.body.push(inst(OP_LABEL, &[lbl_merge]));
+    }
+
+    /// Guest `s_barrier` in the mesh stage, direct mode: if a hoisted `GS_ALLOC_REQ` follows
+    /// this barrier (A2), evaluate its SALU prefix into fresh SSA values and publish the word
+    /// now, so it is visible right after the phase barrier. No guest register is written.
+    pub(super) fn emit_hoisted_alloc_publish(&mut self, pc_bytes: u32) -> Result<(), EmitError> {
+        let Some(prefix) = self.mesh.direct.as_ref().and_then(|d| d.publish_at.get(&pc_bytes)).cloned() else {
+            return Ok(());
+        };
+        let m0 = self.eval_alloc_prefix(&prefix)?;
+        self.emit_alloc_word_store(m0);
         Ok(())
+    }
+
+    /// The `m0` value at the end of `prefix` (instructions accepted by
+    /// [`hamlet_ir::is_pure_alloc_prefix_op`]), computed as SSA values from the current guest
+    /// registers without writing any of them. `SCC` is never read by these ops, so `s_cmp_*`
+    /// contributes nothing.
+    fn eval_alloc_prefix(&mut self, prefix: &[DecodedInst]) -> Result<u32, EmitError> {
+        // Register written by the prefix (its `ScalarDst` code: `s<n>` or `m0`) -> its new value.
+        let m0 = ScalarDst::M0.to_code();
+        let mut defs: HashMap<u8, u32> = HashMap::new();
+        let src = |b: &mut Self, defs: &HashMap<u8, u32>, op: Operand| match op {
+            Operand::Sgpr(n) => defs.get(&n).copied().unwrap_or_else(|| b.read_sgpr(n)),
+            Operand::M0 => defs.get(&m0).copied().unwrap_or_else(|| b.load_var_u32(b.var_m0)),
+            other => b.read_operand_u32(other),
+        };
+        for d in prefix {
+            // `hamlet_ir::alloc_prefix_op` is the one list of hoistable ops; every variant is
+            // evaluated here.
+            let Some(op) = hamlet_ir::alloc_prefix_op(&d.op) else {
+                return Err(unimplemented(d.pc_bytes, &d.op));
+            };
+            let (sdst, val) = match op {
+                AllocPrefixOp::Mov { dst, src: s } => (dst, src(self, &defs, s)),
+                AllocPrefixOp::Not { dst, src: s } => {
+                    let a = src(self, &defs, s);
+                    (dst, self.op1(OP_NOT, self.ty_u32, a))
+                }
+                AllocPrefixOp::MovK { dst, imm } => (dst, self.const_u32(imm as i32 as u32)),
+                AllocPrefixOp::Bin { op, dst, a, b } => {
+                    let a = src(self, &defs, a);
+                    let b = src(self, &defs, b);
+                    let shift = |bld: &mut Self, opc: u16| {
+                        let sh = bld.u32_and_const(b, 31);
+                        bld.op2(opc, bld.ty_u32, a, sh)
+                    };
+                    let v = match op {
+                        AllocPrefixBinOp::Add => self.op2(OP_I_ADD, self.ty_u32, a, b),
+                        AllocPrefixBinOp::Sub => self.op2(OP_I_SUB, self.ty_u32, a, b),
+                        AllocPrefixBinOp::And => self.op2(OP_BITWISE_AND, self.ty_u32, a, b),
+                        AllocPrefixBinOp::Or => self.op2(OP_BITWISE_OR, self.ty_u32, a, b),
+                        AllocPrefixBinOp::Xor => self.op2(OP_BITWISE_XOR, self.ty_u32, a, b),
+                        AllocPrefixBinOp::Shl => shift(self, OP_SHIFT_LEFT_LOGICAL),
+                        AllocPrefixBinOp::Lshr => shift(self, OP_SHIFT_RIGHT_LOGICAL),
+                        AllocPrefixBinOp::Ashr => shift(self, OP_SHIFT_RIGHT_ARITHMETIC),
+                        AllocPrefixBinOp::Mul => self.op2(OP_I_MUL, self.ty_u32, a, b),
+                    };
+                    (dst, v)
+                }
+                AllocPrefixOp::Cmp => continue,
+            };
+            if matches!(sdst, ScalarDst::Sgpr(_) | ScalarDst::M0) {
+                defs.insert(sdst.to_code(), val);
+            }
+        }
+        Ok(defs.get(&m0).copied().unwrap_or_else(|| self.load_var_u32(self.var_m0)))
     }
 
     /// `exp` in the mesh stage: buffer the export of an active lane (see the module docs).
@@ -533,6 +705,12 @@ impl SpvBuilder {
         self.body.push(inst(OP_SELECTION_MERGE, &[lbl_merge, 0]));
         self.body.push(inst(OP_BRANCH_CONDITIONAL, &[active, lbl_do, lbl_merge]));
         self.body.push(inst(OP_LABEL, &[lbl_do]));
+        if self.mesh.direct.is_some() {
+            self.emit_direct_mesh_exp(target, en, vsrc, compr);
+            self.body.push(inst(OP_BRANCH, &[lbl_merge]));
+            self.body.push(inst(OP_LABEL, &[lbl_merge]));
+            return Ok(());
+        }
         let c1 = self.const_u32(1);
         match target {
             ExpTarget::Prim => {
@@ -541,26 +719,7 @@ impl SpvBuilder {
                 self.store_var(self.mesh.did_prim, c1);
             }
             ExpTarget::Pos(1) if self.mesh.misc_layer || self.mesh.misc_viewport => {
-                if self.mesh.misc_layer && (en & 0x4) != 0 {
-                    let raw_z = self.read_vgpr(vsrc[2]);
-                    let layer = self.u32_and_const(raw_z, 0x7FF);
-                    let p = self.id();
-                    self.body.push(inst(
-                        OP_ACCESS_CHAIN,
-                        &[self.mesh.ty_ptr_wg_word, p, self.mesh.wg_layer, self.mesh.idx],
-                    ));
-                    self.body.push(inst(OP_STORE, &[p, layer]));
-                }
-                if self.mesh.misc_viewport && (en & 0x8) != 0 {
-                    let raw_w = self.read_vgpr(vsrc[3]);
-                    let vp = self.u32_and_const(raw_w, 0xF);
-                    let p = self.id();
-                    self.body.push(inst(
-                        OP_ACCESS_CHAIN,
-                        &[self.mesh.ty_ptr_wg_word, p, self.mesh.wg_viewport, self.mesh.idx],
-                    ));
-                    self.body.push(inst(OP_STORE, &[p, vp]));
-                }
+                self.store_misc_words(en, vsrc);
             }
             ExpTarget::Param(n) if !compr && self.opts.f16_params.contains_key(&n) => {
                 if (en & 0x3) != 0 || en == 0 {
@@ -586,12 +745,7 @@ impl SpvBuilder {
                 }
             }
             _ => {
-                let mut comps = self.export_components(en, vsrc, compr);
-                if target == ExpTarget::Pos(0) && en & 0x8 == 0 {
-                    comps[3] = self.const_f32(1.0);
-                }
-                let vec = self.id();
-                self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.mesh.ty_v4f32, vec, comps[0], comps[1], comps[2], comps[3]]));
+                let vec = self.mesh_export_vec4(target, en, vsrc, compr);
                 let buf = match target {
                     ExpTarget::Pos(0) => {
                         self.store_var(self.mesh.did_vtx, c1);
@@ -607,6 +761,275 @@ impl SpvBuilder {
         self.body.push(inst(OP_BRANCH, &[lbl_merge]));
         self.body.push(inst(OP_LABEL, &[lbl_merge]));
         Ok(())
+    }
+
+    /// The `vec4` of an `exp pos*` / `param*` (not packed-`f16`): `export_components`, with
+    /// `pos0` forced to `w = 1.0` when `en & 8` is clear.
+    fn mesh_export_vec4(&mut self, target: ExpTarget, en: u8, vsrc: [u8; 4], compr: bool) -> u32 {
+        let mut comps = self.export_components(en, vsrc, compr);
+        if target == ExpTarget::Pos(0) && en & 0x8 == 0 {
+            comps[3] = self.const_f32(1.0);
+        }
+        let vec = self.id();
+        self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.mesh.ty_v4f32, vec, comps[0], comps[1], comps[2], comps[3]]));
+        vec
+    }
+
+    /// `exp pos1` carrying the misc vector: this vertex's Workgroup layer / viewport words.
+    fn store_misc_words(&mut self, en: u8, vsrc: [u8; 4]) {
+        if self.mesh.misc_layer && (en & 0x4) != 0 {
+            let raw_z = self.read_vgpr(vsrc[2]);
+            let layer = self.u32_and_const(raw_z, 0x7FF);
+            let p = self.id();
+            self.body.push(inst(
+                OP_ACCESS_CHAIN,
+                &[self.mesh.ty_ptr_wg_word, p, self.mesh.wg_layer, self.mesh.idx],
+            ));
+            self.body.push(inst(OP_STORE, &[p, layer]));
+        }
+        if self.mesh.misc_viewport && (en & 0x8) != 0 {
+            let raw_w = self.read_vgpr(vsrc[3]);
+            let vp = self.u32_and_const(raw_w, 0xF);
+            let p = self.id();
+            self.body.push(inst(
+                OP_ACCESS_CHAIN,
+                &[self.mesh.ty_ptr_wg_word, p, self.mesh.wg_viewport, self.mesh.idx],
+            ));
+            self.body.push(inst(OP_STORE, &[p, vp]));
+        }
+    }
+
+    /// Direct-mode body of an `exp` (inside the active-lane guard): store straight to the
+    /// `MeshEXT` outputs at `idx`, behind `idx < nv` / `idx < np` (see the module docs).
+    fn emit_direct_mesh_exp(&mut self, target: ExpTarget, en: u8, vsrc: [u8; 4], compr: bool) {
+        let Some((nv_var, np_var)) = self.mesh.direct.as_ref().map(|d| (d.nv, d.np)) else {
+            return;
+        };
+        let c1 = self.const_u32(1);
+        let idx = self.mesh.idx;
+        match target {
+            ExpTarget::Prim => {
+                let raw = self.read_vgpr(vsrc[0]);
+                self.store_var(self.mesh.buf_prim, raw);
+                self.store_var(self.mesh.did_prim, c1);
+                let np = self.load_var_u32(np_var);
+                let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, np);
+                let m = self.begin_if(inb);
+                let nv = self.load_var_u32(nv_var);
+                let ix = self.clamp_triangle(raw, nv);
+                self.store_triangle(ix, raw);
+                self.end_if(m);
+            }
+            ExpTarget::Pos(1) if self.mesh.misc_layer || self.mesh.misc_viewport => {
+                self.store_misc_words(en, vsrc);
+            }
+            _ => {
+                if target == ExpTarget::Pos(0) {
+                    self.store_var(self.mesh.did_vtx, c1);
+                }
+                let nv = self.load_var_u32(nv_var);
+                let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, nv);
+                let m = self.begin_if(inb);
+                match target {
+                    ExpTarget::Param(n) if !compr && self.opts.f16_params.contains_key(&n) => {
+                        if (en & 0x3) != 0 || en == 0 {
+                            let lo = self.unpack_packed_f16_param_pair(en, vsrc, false);
+                            let vec = self.id();
+                            self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.mesh.ty_v4f32, vec, lo[0], lo[1], lo[2], lo[3]]));
+                            let out = self.mesh.out_params[&n];
+                            self.store_out_v4(out, vec);
+                        }
+                        if (en & 0xC) != 0
+                            && let Some(&hi_out) = self.mesh.out_params_hi.get(&n)
+                        {
+                            let hi = self.unpack_packed_f16_param_pair(en, vsrc, true);
+                            let vec = self.id();
+                            self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.mesh.ty_v4f32, vec, hi[0], hi[1], hi[2], hi[3]]));
+                            self.store_out_v4(hi_out, vec);
+                        }
+                    }
+                    ExpTarget::Pos(0) => {
+                        let vec = self.mesh_export_vec4(target, en, vsrc, compr);
+                        let c0 = self.const_u32(0);
+                        let p = self.id();
+                        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_v4f32, p, self.mesh.var_verts, idx, c0]));
+                        self.body.push(inst(OP_STORE, &[p, vec]));
+                        self.store_mesh_buf(self.mesh.buf_pos, vec);
+                    }
+                    ExpTarget::Pos(_) => {
+                        // Clip distances: the staged epilogue writes the first `clip` channels.
+                        let vec = self.mesh_export_vec4(target, en, vsrc, compr);
+                        for k in 0..self.mesh.clip {
+                            let f = self.id();
+                            self.body.push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_f32, f, vec, k]));
+                            self.store_clip(k, f);
+                        }
+                        self.store_mesh_buf(self.mesh.buf_clip, vec);
+                    }
+                    ExpTarget::Param(n) => {
+                        let vec = self.mesh_export_vec4(target, en, vsrc, compr);
+                        let out = self.mesh.out_params[&n];
+                        self.store_out_v4(out, vec);
+                    }
+                    _ => unreachable!("emit_mesh_exp filters the export targets"),
+                }
+                self.end_if(m);
+            }
+        }
+    }
+
+    /// `out[idx] = val` for a per-vertex `vec4` output array.
+    fn store_out_v4(&mut self, out: u32, val: u32) {
+        let p = self.id();
+        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_v4f32, p, out, self.mesh.idx]));
+        self.body.push(inst(OP_STORE, &[p, val]));
+    }
+
+    /// `ClipDistance[k]` of vertex `idx` = `val`.
+    fn store_clip(&mut self, k: u32, val: u32) {
+        let c1 = self.const_u32(1);
+        let ck = self.const_u32(k);
+        let p = self.id();
+        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_f32, p, self.mesh.var_verts, self.mesh.idx, c1, ck]));
+        self.body.push(inst(OP_STORE, &[p, val]));
+    }
+
+    /// Triangle `idx`: indices `ix` and the cull flag from bit 31 of the raw `exp prim` word.
+    fn store_triangle(&mut self, ix: [u32; 3], raw: u32) {
+        let idx = self.mesh.idx;
+        let tri = self.id();
+        self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.ty_v3u32, tri, ix[0], ix[1], ix[2]]));
+        let p = self.id();
+        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_v3u32, p, self.mesh.var_prim_idx, idx]));
+        self.body.push(inst(OP_STORE, &[p, tri]));
+        // NGG null-primitive bit 31 -> `CullPrimitiveEXT`.
+        let c0 = self.const_u32(0);
+        let c31 = self.const_u32(31);
+        let null_bit = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, raw, c31);
+        let cull = self.op2(OP_I_NOT_EQUAL, self.ty_bool, null_bit, c0);
+        let pc = self.id();
+        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_bool, pc, self.mesh.var_prim_cull, idx]));
+        self.body.push(inst(OP_STORE, &[pc, cull]));
+    }
+
+    /// Triangle indices `[8:0] / [18:10] / [28:20]` of `raw`, each clamped to `nv - 1` (0 when
+    /// `nv == 0`).
+    fn clamp_triangle(&mut self, raw: u32, nv: u32) -> [u32; 3] {
+        let c0 = self.const_u32(0);
+        let c1 = self.const_u32(1);
+        let nvm1 = self.op2(OP_I_SUB, self.ty_u32, nv, c1);
+        let any_v = self.op2(OP_U_GREATER_THAN, self.ty_bool, nv, c0);
+        let maxi = self.select(self.ty_u32, any_v, nvm1, c0);
+        let mut ix = [0u32; 3];
+        for (k, shift) in [0u32, 10, 20].into_iter().enumerate() {
+            let sh = if shift == 0 {
+                raw
+            } else {
+                let cs = self.const_u32(shift);
+                self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, raw, cs)
+            };
+            let i = self.u32_and_const(sh, 0x1FF);
+            ix[k] = self.glsl(self.ty_u32, GLSL_UMIN, &[i, maxi]);
+        }
+        ix
+    }
+
+    /// Sanitized counts of the allocation word `m0`: `(nv, np, counts_ok)`. A field above the
+    /// group size is not a count, so the group is empty; no vertices means no triangles.
+    fn sanitize_mesh_counts(&mut self, m0: u32) -> (u32, u32, u32) {
+        let c128 = self.const_u32(MESH_LOCAL_SIZE);
+        let vmask = self.u32_and_const(m0, 0xFFF);
+        let c12 = self.const_u32(12);
+        let hi = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, m0, c12);
+        let pmask = self.u32_and_const(hi, 0xFFF);
+        let c0 = self.const_u32(0);
+        let v_ok = self.op2(OP_U_LESS_THAN_EQUAL, self.ty_bool, vmask, c128);
+        let p_ok = self.op2(OP_U_LESS_THAN_EQUAL, self.ty_bool, pmask, c128);
+        let counts_ok = self.op2(OP_LOGICAL_AND, self.ty_bool, v_ok, p_ok);
+        let nv = self.select(self.ty_u32, counts_ok, vmask, c0);
+        let any_v = self.op2(OP_I_NOT_EQUAL, self.ty_bool, nv, c0);
+        let p_use = self.op2(OP_LOGICAL_AND, self.ty_bool, counts_ok, any_v);
+        let np = self.select(self.ty_u32, p_use, pmask, c0);
+        (nv, np, counts_ok)
+    }
+
+    /// Direct mode, phase loop, right after [`Self::emit_phase_vote`]: run
+    /// [`Self::emit_direct_mesh_setup`] once, when phase `k + 1` starts or the loop is left
+    /// earlier. Every operand is workgroup-uniform. No-op for the staged lowering.
+    pub(super) fn emit_direct_mesh_setup_after_vote(&mut self, leave: u32) {
+        let Some((k, outputs_set)) = self.mesh.direct.as_ref().map(|d| (d.alloc_phase, d.outputs_set)) else {
+            return;
+        };
+        let c0 = self.const_u32(0);
+        let set_raw = self.load_var_u32(outputs_set);
+        let set = self.subgroup_broadcast_first_u32(set_raw);
+        let not_set = self.op2(OP_I_EQUAL, self.ty_bool, set, c0);
+        let phase_raw = self.load_var_u32(self.mesh.phase);
+        let phase = self.subgroup_broadcast_first_u32(phase_raw);
+        let c_next = self.const_u32(k + 1);
+        let at = self.op2(OP_I_EQUAL, self.ty_bool, phase, c_next);
+        let go = self.op2(OP_LOGICAL_OR, self.ty_bool, at, leave);
+        let cond = self.op2(OP_LOGICAL_AND, self.ty_bool, not_set, go);
+        let m = self.begin_if(cond);
+        self.emit_direct_mesh_setup();
+        self.end_if(m);
+    }
+
+    /// The direct plan's `alloc_phase` `k` (`None` = staged lowering).
+    pub(super) fn direct_mesh_alloc_phase(&self) -> Option<u32> {
+        self.mesh.direct.as_ref().map(|d| d.alloc_phase)
+    }
+
+    /// Direct mode: read the allocation word (after a barrier), sanitize it, issue the module's
+    /// single `OpSetMeshOutputsEXT`, record the counts, and zero-fill this invocation's slots
+    /// below them (see the module docs). Must run in workgroup-uniform control flow, once.
+    pub(super) fn emit_direct_mesh_setup(&mut self) {
+        let Some((outputs_set, nv_var, np_var, m0_var)) =
+            self.mesh.direct.as_ref().map(|d| (d.outputs_set, d.nv, d.np, d.m0))
+        else {
+            return;
+        };
+        let alloc = self.mesh.var_alloc;
+        let m0_raw = self.atomic_load_wg(alloc);
+        let m0 = self.subgroup_broadcast_first_u32(m0_raw);
+        let (nv, np, _) = self.sanitize_mesh_counts(m0);
+        self.body.push(inst(OP_SET_MESH_OUTPUTS_EXT, &[nv, np]));
+        let c0 = self.const_u32(0);
+        let c1 = self.const_u32(1);
+        self.store_var(nv_var, nv);
+        self.store_var(np_var, np);
+        self.store_var(m0_var, m0);
+        self.store_var(outputs_set, c1);
+
+        let idx = self.mesh.idx;
+        let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, nv);
+        let m = self.begin_if(inb);
+        let f0 = self.const_f32(0.0);
+        let zero4 = self.id();
+        self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.mesh.ty_v4f32, zero4, f0, f0, f0, f0]));
+        let p = self.id();
+        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_v4f32, p, self.mesh.var_verts, idx, c0]));
+        self.body.push(inst(OP_STORE, &[p, zero4]));
+        for k in 0..self.mesh.clip {
+            self.store_clip(k, f0);
+        }
+        let outs: Vec<u32> = self.mesh.out_params.values().chain(self.mesh.out_params_hi.values()).copied().collect();
+        for out in outs {
+            self.store_out_v4(out, zero4);
+        }
+        self.end_if(m);
+
+        let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, np);
+        let m = self.begin_if(inb);
+        self.store_triangle([c0; 3], c0);
+        for out in [self.mesh.var_prim_layer, self.mesh.var_prim_viewport] {
+            if out != 0 {
+                let p = self.id();
+                self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_u32, p, out, idx]));
+                self.body.push(inst(OP_STORE, &[p, c0]));
+            }
+        }
+        self.end_if(m);
     }
 
     /// After the inner state machine stopped (at a barrier, done, or on the guard): count this
@@ -672,8 +1095,8 @@ impl SpvBuilder {
         self.psb_u32_ptr(a)
     }
 
-    /// Open `if (cond) {`; returns the merge label for [`Self::diag_end`].
-    fn diag_begin(&mut self, cond: u32) -> u32 {
+    /// Open `if (cond) {`; returns the merge label for [`Self::end_if`].
+    fn begin_if(&mut self, cond: u32) -> u32 {
         let lbl_do = self.id();
         let lbl_merge = self.id();
         self.body.push(inst(OP_SELECTION_MERGE, &[lbl_merge, 0]));
@@ -682,7 +1105,7 @@ impl SpvBuilder {
         lbl_merge
     }
 
-    fn diag_end(&mut self, lbl_merge: u32) {
+    fn end_if(&mut self, lbl_merge: u32) {
         self.body.push(inst(OP_BRANCH, &[lbl_merge]));
         self.body.push(inst(OP_LABEL, &[lbl_merge]));
     }
@@ -704,16 +1127,16 @@ impl SpvBuilder {
 
     /// Inside a block already gated on `diag_on`: `if (cond) count += 1`.
     fn diag_count_if_on(&mut self, cond: u32, off: u64) {
-        let m = self.diag_begin(cond);
+        let m = self.begin_if(cond);
         let c1 = self.const_u32(1);
         self.diag_atomic(OP_ATOMIC_I_ADD, off, c1);
-        self.diag_end(m);
+        self.end_if(m);
     }
 
     /// Inside a block gated on `diag_on`: if `cond`, claim the record at `off`
     /// (compare-exchange 0 -> 1) and, if this invocation won, store `vals` after the claim word.
     fn diag_claim_if_on(&mut self, cond: u32, off: u64, vals: &[u32]) {
-        let m = self.diag_begin(cond);
+        let m = self.begin_if(cond);
         let p = self.diag_ptr(off);
         let c_dev = self.const_u32(SCOPE_DEVICE);
         let c_sem = self.const_u32(SEM_NONE);
@@ -722,14 +1145,14 @@ impl SpvBuilder {
         let old = self.id();
         self.body.push(inst(OP_ATOMIC_COMPARE_EXCHANGE, &[self.ty_u32, old, p, c_dev, c_sem, c_sem, c1, c0]));
         let won = self.op2(OP_I_EQUAL, self.ty_bool, old, c0);
-        let m2 = self.diag_begin(won);
+        let m2 = self.begin_if(won);
         for (k, &v) in vals.iter().enumerate() {
             let c = self.const_u64(off + 4 + 4 * k as u64);
             let a = self.op2(OP_I_ADD, self.ty_u64, self.val_diag_bda, c);
             self.store_psb_u32(a, v);
         }
-        self.diag_end(m2);
-        self.diag_end(m);
+        self.end_if(m2);
+        self.end_if(m);
     }
 
     /// Per-vertex diagnostics (see [`mesh_diag`]): `has` = exported, `inb` = below the count,
@@ -743,7 +1166,7 @@ impl SpvBuilder {
         self.diag_count_if(miss, mesh_diag::VERTS_MISSING);
         {
             let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, miss);
-            let m = self.diag_begin(on);
+            let m = self.begin_if(on);
             let sid = self.val_shader_id;
             let idx = self.mesh.idx;
             let lane = self.val_lane_id;
@@ -772,10 +1195,10 @@ impl SpvBuilder {
             let sg25 = if self.sgpr_vars.contains_key(&25) { self.read_sgpr(25) } else { self.const_u32(0xDEAD) };
             let t = self.op2(OP_I_EQUAL, self.ty_bool, idx, idx);
             self.diag_claim_if_on(t, mesh_diag::FIRST_MISSING, &[sid, idx, lane, sg, pc, ph, it, lo, hi, counts, lds[0], lds[1], lds[2], sg21, sg25]);
-            self.diag_end(m);
+            self.end_if(m);
         }
         let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, wv);
-        let m = self.diag_begin(on);
+        let m = self.begin_if(on);
         let c1 = self.const_u32(1);
         self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::VERTS_WRITTEN, c1);
         let pos = self.load_mesh_buf(self.mesh.buf_pos);
@@ -838,64 +1261,24 @@ impl SpvBuilder {
         self.diag_claim_if_on(inclip, mesh_diag::FIRST_IN_CLIP, &[sid, bits[0], bits[1], bits[2], bits[3]]);
         let idx = self.mesh.idx;
         self.diag_claim_if_on(bad, mesh_diag::FIRST_NAN, &[sid, bits[0], bits[1], bits[2], bits[3], counts, wg, idx]);
-        self.diag_end(m);
+        self.end_if(m);
     }
 
-    /// The uniform epilogue: `OpSetMeshOutputsEXT`, then this invocation's vertex and triangle.
+    /// The uniform epilogue: `OpSetMeshOutputsEXT`, then this invocation's vertex and triangle
+    /// (staged), or the misc layer / viewport resolution and diagnostics (direct).
     pub(super) fn emit_mesh_epilogue(&mut self) {
+        if self.mesh.direct.is_some() {
+            self.emit_direct_mesh_epilogue();
+            return;
+        }
         let alloc = self.mesh.var_alloc;
         let m0_raw = self.atomic_load_wg(alloc);
         let m0 = self.subgroup_broadcast_first_u32(m0_raw);
-        let c128 = self.const_u32(MESH_LOCAL_SIZE);
-        let vmask = self.u32_and_const(m0, 0xFFF);
-        let c12 = self.const_u32(12);
-        let hi = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, m0, c12);
-        let pmask = self.u32_and_const(hi, 0xFFF);
-        // A field above the group size is not a count: the group is empty (see the module docs).
-        let c0 = self.const_u32(0);
-        let v_ok = self.op2(OP_U_LESS_THAN_EQUAL, self.ty_bool, vmask, c128);
-        let p_ok = self.op2(OP_U_LESS_THAN_EQUAL, self.ty_bool, pmask, c128);
-        let counts_ok = self.op2(OP_LOGICAL_AND, self.ty_bool, v_ok, p_ok);
-        let nv = self.select(self.ty_u32, counts_ok, vmask, c0);
-        // No vertices, no triangles.
-        let any_v = self.op2(OP_I_NOT_EQUAL, self.ty_bool, nv, c0);
-        let p_use = self.op2(OP_LOGICAL_AND, self.ty_bool, counts_ok, any_v);
-        let np = self.select(self.ty_u32, p_use, pmask, c0);
+        let (nv, np, counts_ok) = self.sanitize_mesh_counts(m0);
         self.body.push(inst(OP_SET_MESH_OUTPUTS_EXT, &[nv, np]));
+        let c0 = self.const_u32(0);
         let idx = self.mesh.idx;
-        if self.emit_diag {
-            let first = self.op2(OP_I_EQUAL, self.ty_bool, idx, c0);
-            let bad = self.op1(OP_LOGICAL_NOT, self.ty_bool, counts_ok);
-            let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, first);
-            let on = self.op2(OP_LOGICAL_AND, self.ty_bool, on, bad);
-            let m = self.diag_begin(on);
-            let c1 = self.const_u32(1);
-            self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::GROUPS_BAD_COUNTS, c1);
-            let sid = self.val_shader_id;
-            for (off, v) in [(mesh_diag::BAD_COUNTS_WORK, sid), (mesh_diag::BAD_COUNTS_M0, m0)] {
-                let c = self.const_u64(off);
-                let a = self.op2(OP_I_ADD, self.ty_u64, self.val_diag_bda, c);
-                self.store_psb_u32(a, v);
-            }
-            self.diag_end(m);
-        }
-
-        // Diagnostics (m6 p3f): per group, from invocation 0.
-        if self.emit_diag {
-            let first = self.op2(OP_I_EQUAL, self.ty_bool, idx, c0);
-            let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, first);
-            let m = self.diag_begin(on);
-            let c1 = self.const_u32(1);
-            self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::GROUPS, c1);
-            self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::SUM_VERTS, nv);
-            self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::SUM_PRIMS, np);
-            self.diag_atomic(OP_ATOMIC_U_MAX, mesh_diag::MAX_PRIMS, np);
-            self.diag_atomic(OP_ATOMIC_U_MAX, mesh_diag::MAX_VERTS, nv);
-            let none = self.op2(OP_I_EQUAL, self.ty_bool, np, c0);
-            let no = self.select(self.ty_u32, none, c1, c0);
-            self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::GROUPS_NO_PRIMS, no);
-            self.diag_end(m);
-        }
+        self.emit_mesh_group_diag(m0, counts_ok, nv, np);
 
         // Vertex.
         let did = self.load_var_u32(self.mesh.did_vtx);
@@ -916,14 +1299,10 @@ impl SpvBuilder {
         self.body.push(inst(OP_STORE, &[p, pos]));
         if self.mesh.clip > 0 {
             let clip = self.load_mesh_buf(self.mesh.buf_clip);
-            let c1 = self.const_u32(1);
             for k in 0..self.mesh.clip {
                 let f = self.id();
                 self.body.push(inst(OP_COMPOSITE_EXTRACT, &[self.ty_f32, f, clip, k]));
-                let ck = self.const_u32(k);
-                let p = self.id();
-                self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_f32, p, self.mesh.var_verts, idx, c1, ck]));
-                self.body.push(inst(OP_STORE, &[p, f]));
+                self.store_clip(k, f);
             }
         }
         let params: Vec<(u32, MeshBuf)> = self
@@ -935,9 +1314,7 @@ impl SpvBuilder {
             .collect();
         for (out, buf) in params {
             let v = self.load_mesh_buf(buf);
-            let p = self.id();
-            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_v4f32, p, out, idx]));
-            self.body.push(inst(OP_STORE, &[p, v]));
+            self.store_out_v4(out, v);
         }
         self.body.push(inst(OP_BRANCH, &[lbl_vm]));
         self.body.push(inst(OP_LABEL, &[lbl_vm]));
@@ -955,78 +1332,148 @@ impl SpvBuilder {
         self.body.push(inst(OP_BRANCH_CONDITIONAL, &[inb, lbl_p, lbl_pm]));
         self.body.push(inst(OP_LABEL, &[lbl_p]));
         let raw = self.load_var_u32(self.mesh.buf_prim);
-        let c1 = self.const_u32(1);
-        let nvm1 = self.op2(OP_I_SUB, self.ty_u32, nv, c1);
-        let any_v = self.op2(OP_U_GREATER_THAN, self.ty_bool, nv, c0);
-        let maxi = self.select(self.ty_u32, any_v, nvm1, c0);
-        let mut ix = [0u32; 3];
-        for (k, shift) in [0u32, 10, 20].into_iter().enumerate() {
-            let sh = if shift == 0 {
-                raw
-            } else {
-                let cs = self.const_u32(shift);
-                self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, raw, cs)
-            };
-            let i = self.u32_and_const(sh, 0x1FF);
-            ix[k] = self.glsl(self.ty_u32, GLSL_UMIN, &[i, maxi]);
-        }
-        let tri = self.id();
-        self.body.push(inst(OP_COMPOSITE_CONSTRUCT, &[self.ty_v3u32, tri, ix[0], ix[1], ix[2]]));
-        let p = self.id();
-        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_v3u32, p, self.mesh.var_prim_idx, idx]));
-        self.body.push(inst(OP_STORE, &[p, tri]));
-        // NGG null-primitive bit 31 -> `CullPrimitiveEXT`.
-        let c31 = self.const_u32(31);
-        let null_bit = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, raw, c31);
-        let cull = self.op2(OP_I_NOT_EQUAL, self.ty_bool, null_bit, c0);
-        let pc = self.id();
-        self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_bool, pc, self.mesh.var_prim_cull, idx]));
-        self.body.push(inst(OP_STORE, &[pc, cull]));
-        if self.mesh.misc_layer {
-            let src = self.id();
-            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_wg_word, src, self.mesh.wg_layer, ix[0]]));
-            let val = self.op1(OP_LOAD, self.ty_u32, src);
-            let dst = self.id();
-            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_u32, dst, self.mesh.var_prim_layer, idx]));
-            self.body.push(inst(OP_STORE, &[dst, val]));
-        }
-        if self.mesh.misc_viewport {
-            let src = self.id();
-            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_wg_word, src, self.mesh.wg_viewport, ix[0]]));
-            let val = self.op1(OP_LOAD, self.ty_u32, src);
-            let dst = self.id();
-            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_u32, dst, self.mesh.var_prim_viewport, idx]));
-            self.body.push(inst(OP_STORE, &[dst, val]));
-        }
-        if self.emit_diag {
-            // Diagnostics count exported triangles only.
-            let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, wp);
-            let m = self.diag_begin(on);
-            let e01 = self.op2(OP_I_EQUAL, self.ty_bool, ix[0], ix[1]);
-            let e12 = self.op2(OP_I_EQUAL, self.ty_bool, ix[1], ix[2]);
-            let e02 = self.op2(OP_I_EQUAL, self.ty_bool, ix[0], ix[2]);
-            let a = self.op2(OP_LOGICAL_OR, self.ty_bool, e01, e12);
-            let degen = self.op2(OP_LOGICAL_OR, self.ty_bool, a, e02);
-            self.diag_count_if_on(degen, mesh_diag::PRIMS_DEGENERATE);
-            let c10 = self.const_u32(10);
-            let c20 = self.const_u32(20);
-            let i1 = self.op2(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, ix[1], c10);
-            let i2 = self.op2(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, ix[2], c20);
-            let pk = self.op2(OP_BITWISE_OR, self.ty_u32, ix[0], i1);
-            let pk = self.op2(OP_BITWISE_OR, self.ty_u32, pk, i2);
-            let any = self.op2(OP_I_EQUAL, self.ty_bool, c0, c0);
-            let sid = self.val_shader_id;
-            self.diag_claim_if_on(any, mesh_diag::FIRST_PRIM, &[sid, raw, pk]);
-            self.diag_end(m);
-        }
+        let ix = self.clamp_triangle(raw, nv);
+        self.store_triangle(ix, raw);
+        self.emit_misc_prim_resolve(ix[0]);
+        self.emit_mesh_triangle_diag(wp, ix, raw);
         self.body.push(inst(OP_BRANCH, &[lbl_pm]));
         self.body.push(inst(OP_LABEL, &[lbl_pm]));
+        self.emit_mesh_prims_missing_diag(np);
+    }
+
+    /// Direct-mode epilogue (after the last phase barrier): the outputs are already written, so
+    /// only the per-primitive misc layer / viewport (from other vertices' Workgroup words) and
+    /// the diagnostics remain, both from Function copies of what this invocation wrote.
+    fn emit_direct_mesh_epilogue(&mut self) {
+        let Some((nv_var, np_var, m0_var)) = self.mesh.direct.as_ref().map(|d| (d.nv, d.np, d.m0)) else {
+            return;
+        };
+        let c0 = self.const_u32(0);
+        let idx = self.mesh.idx;
+        let nv = self.load_var_u32(nv_var);
+        let np = self.load_var_u32(np_var);
         if self.emit_diag {
-            let did = self.load_var_u32(self.mesh.did_prim);
-            let none = self.op2(OP_I_EQUAL, self.ty_bool, did, c0);
-            let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, np);
-            let miss = self.op2(OP_LOGICAL_AND, self.ty_bool, none, inb);
-            self.diag_count_if(miss, mesh_diag::PRIMS_MISSING);
+            let m0 = self.load_var_u32(m0_var);
+            let (_, _, counts_ok) = self.sanitize_mesh_counts(m0);
+            self.emit_mesh_group_diag(m0, counts_ok, nv, np);
+            let did = self.load_var_u32(self.mesh.did_vtx);
+            let has = self.op2(OP_I_NOT_EQUAL, self.ty_bool, did, c0);
+            let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, nv);
+            let wv = self.op2(OP_LOGICAL_AND, self.ty_bool, has, inb);
+            self.emit_mesh_vertex_diag(has, inb, wv, nv, np);
         }
+        if self.mesh.misc_layer || self.mesh.misc_viewport || self.emit_diag {
+            let did = self.load_var_u32(self.mesh.did_prim);
+            let has = self.op2(OP_I_NOT_EQUAL, self.ty_bool, did, c0);
+            let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, idx, np);
+            let wp = self.op2(OP_LOGICAL_AND, self.ty_bool, has, inb);
+            let m = self.begin_if(inb);
+            // The same indices the export stored (0 when the triangle was not exported).
+            let raw = self.load_var_u32(self.mesh.buf_prim);
+            let ix = self.clamp_triangle(raw, nv);
+            self.emit_misc_prim_resolve(ix[0]);
+            self.emit_mesh_triangle_diag(wp, ix, raw);
+            self.end_if(m);
+        }
+        self.emit_mesh_prims_missing_diag(np);
+    }
+
+    /// Diagnostics (m6 p3f) per group, from invocation 0: bad counts (with `m0`), then the
+    /// group / count sums.
+    fn emit_mesh_group_diag(&mut self, m0: u32, counts_ok: u32, nv: u32, np: u32) {
+        if !self.emit_diag {
+            return;
+        }
+        let c0 = self.const_u32(0);
+        let idx = self.mesh.idx;
+        {
+            let first = self.op2(OP_I_EQUAL, self.ty_bool, idx, c0);
+            let bad = self.op1(OP_LOGICAL_NOT, self.ty_bool, counts_ok);
+            let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, first);
+            let on = self.op2(OP_LOGICAL_AND, self.ty_bool, on, bad);
+            let m = self.begin_if(on);
+            let c1 = self.const_u32(1);
+            self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::GROUPS_BAD_COUNTS, c1);
+            let sid = self.val_shader_id;
+            for (off, v) in [(mesh_diag::BAD_COUNTS_WORK, sid), (mesh_diag::BAD_COUNTS_M0, m0)] {
+                let c = self.const_u64(off);
+                let a = self.op2(OP_I_ADD, self.ty_u64, self.val_diag_bda, c);
+                self.store_psb_u32(a, v);
+            }
+            self.end_if(m);
+        }
+        let first = self.op2(OP_I_EQUAL, self.ty_bool, idx, c0);
+        let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, first);
+        let m = self.begin_if(on);
+        let c1 = self.const_u32(1);
+        self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::GROUPS, c1);
+        self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::SUM_VERTS, nv);
+        self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::SUM_PRIMS, np);
+        self.diag_atomic(OP_ATOMIC_U_MAX, mesh_diag::MAX_PRIMS, np);
+        self.diag_atomic(OP_ATOMIC_U_MAX, mesh_diag::MAX_VERTS, nv);
+        let none = self.op2(OP_I_EQUAL, self.ty_bool, np, c0);
+        let no = self.select(self.ty_u32, none, c1, c0);
+        self.diag_atomic(OP_ATOMIC_I_ADD, mesh_diag::GROUPS_NO_PRIMS, no);
+        self.end_if(m);
+    }
+
+    /// Per-primitive `Layer` / `ViewportIndex` of triangle `idx` from the Workgroup words of
+    /// its first vertex `ix0` (needs a barrier after every vertex's `exp pos1`).
+    fn emit_misc_prim_resolve(&mut self, ix0: u32) {
+        let idx = self.mesh.idx;
+        for (on, wg, out) in [
+            (self.mesh.misc_layer, self.mesh.wg_layer, self.mesh.var_prim_layer),
+            (self.mesh.misc_viewport, self.mesh.wg_viewport, self.mesh.var_prim_viewport),
+        ] {
+            if !on {
+                continue;
+            }
+            let src = self.id();
+            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_wg_word, src, wg, ix0]));
+            let val = self.op1(OP_LOAD, self.ty_u32, src);
+            let dst = self.id();
+            self.body.push(inst(OP_ACCESS_CHAIN, &[self.mesh.ty_ptr_out_u32, dst, out, idx]));
+            self.body.push(inst(OP_STORE, &[dst, val]));
+        }
+    }
+
+    /// Triangle diagnostics (exported triangles only, `wp`): degenerate count and the first
+    /// triangle record.
+    fn emit_mesh_triangle_diag(&mut self, wp: u32, ix: [u32; 3], raw: u32) {
+        if !self.emit_diag {
+            return;
+        }
+        let c0 = self.const_u32(0);
+        let on = self.op2(OP_LOGICAL_AND, self.ty_bool, self.mesh.diag_on, wp);
+        let m = self.begin_if(on);
+        let e01 = self.op2(OP_I_EQUAL, self.ty_bool, ix[0], ix[1]);
+        let e12 = self.op2(OP_I_EQUAL, self.ty_bool, ix[1], ix[2]);
+        let e02 = self.op2(OP_I_EQUAL, self.ty_bool, ix[0], ix[2]);
+        let a = self.op2(OP_LOGICAL_OR, self.ty_bool, e01, e12);
+        let degen = self.op2(OP_LOGICAL_OR, self.ty_bool, a, e02);
+        self.diag_count_if_on(degen, mesh_diag::PRIMS_DEGENERATE);
+        let c10 = self.const_u32(10);
+        let c20 = self.const_u32(20);
+        let i1 = self.op2(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, ix[1], c10);
+        let i2 = self.op2(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, ix[2], c20);
+        let pk = self.op2(OP_BITWISE_OR, self.ty_u32, ix[0], i1);
+        let pk = self.op2(OP_BITWISE_OR, self.ty_u32, pk, i2);
+        let any = self.op2(OP_I_EQUAL, self.ty_bool, c0, c0);
+        let sid = self.val_shader_id;
+        self.diag_claim_if_on(any, mesh_diag::FIRST_PRIM, &[sid, raw, pk]);
+        self.end_if(m);
+    }
+
+    /// Triangle slots below the count that the program never exported.
+    fn emit_mesh_prims_missing_diag(&mut self, np: u32) {
+        if !self.emit_diag {
+            return;
+        }
+        let c0 = self.const_u32(0);
+        let did = self.load_var_u32(self.mesh.did_prim);
+        let none = self.op2(OP_I_EQUAL, self.ty_bool, did, c0);
+        let inb = self.op2(OP_U_LESS_THAN, self.ty_bool, self.mesh.idx, np);
+        let miss = self.op2(OP_LOGICAL_AND, self.ty_bool, none, inb);
+        self.diag_count_if(miss, mesh_diag::PRIMS_MISSING);
     }
 }

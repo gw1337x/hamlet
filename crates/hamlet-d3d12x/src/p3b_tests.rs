@@ -140,7 +140,7 @@ fn vulkan_live_depth_srv_array_slices_and_stencil_ref() {
         stencil_back: replace,
         ..Default::default()
     };
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO, ms, fs, state);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO, ms, fs, state, crate::gpu::NGG_MESH);
     let color = RenderTargetDesc {
         key: 0x7b7b,
         width: 64,

@@ -10,7 +10,7 @@ use hamlet_rdna::kernels::{NggTriangle, kernel_ngg_triangle};
 const NGG_RSRC1: u32 = 0x022c_0343;
 const NGG_RSRC2: u32 = 0x0009_0022;
 
-fn mesh_opts(code_va: Option<u64>) -> CompileOptions {
+pub(crate) fn mesh_opts(code_va: Option<u64>) -> CompileOptions {
     CompileOptions {
         local_size: [MESH_LOCAL_SIZE, 1, 1],
         abi: Some(ShaderAbi::from_pgm_rsrc(ShaderStage::Mesh, NGG_RSRC1, NGG_RSRC2, false)),
@@ -21,7 +21,7 @@ fn mesh_opts(code_va: Option<u64>) -> CompileOptions {
     }
 }
 
-fn spv_insts(words: &[u32]) -> Vec<(u16, Vec<u32>)> {
+pub(crate) fn spv_insts(words: &[u32]) -> Vec<(u16, Vec<u32>)> {
     let mut out = Vec::new();
     let mut i = 5;
     while i < words.len() {
@@ -147,4 +147,15 @@ fn ngg_corpus_sample_compiles_and_validates() {
     }
     eprintln!("{n} NGG corpus shaders checked");
     assert!(n == 0 || n >= 100, "sample size {n}");
+}
+
+/// M7-V3 ticket 03: the compile result reports the `MeshExportPlan` of every mesh shader
+/// (reported only; the staged lowering is unchanged) and none for other stages.
+#[test]
+fn compile_result_reports_the_mesh_export_plan() {
+    let c = compile_rdna_to_spirv(&kernel_ngg_triangle(NggTriangle { params: 1, clip: false }), &mesh_opts(None)).unwrap();
+    assert_eq!(c.mesh_export_plan, Some(hamlet_ir::MeshExportPlan::Direct { alloc_phase: 2 }));
+
+    let cs = compile_rdna_to_spirv(&hamlet_rdna::kernels::kernel_lds_reduction(), &CompileOptions { lds_bytes: 1024, ..Default::default() }).unwrap();
+    assert_eq!(cs.mesh_export_plan, None);
 }

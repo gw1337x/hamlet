@@ -22,7 +22,7 @@ use crate::compile_pool::{CompilePool, DeviceIdentity, Done, JobKind, PipelineCo
 use crate::frame::{ABI_PUSH_CONSTANT_BYTES, AbiPushConstants, RecordedCmd, RecordedFrame, RenderTargetDesc};
 use crate::host_mem::{HostMemoryImporter, host_visible_alloc};
 use crate::page_table::{AliasRegion, GUEST_PAGE_SIZE, MidFrameSparseSplit, SparseVaStats, VkPageTable};
-use crate::pipeline::{self, GraphicsState, InterfaceSlot, PassFormats};
+use crate::pipeline::{self, FirstStage, GraphicsState, InterfaceSlot, MeshStage, PassFormats};
 use crate::targets::{RenderTargetPool, color_range, layout_sync_masks, shader_stages};
 use crate::textures::BindlessResources;
 use crate::timeline::GpuProgress;
@@ -349,8 +349,9 @@ struct Program {
     fs_sig: (u64, u64, usize),
     state: GraphicsState,
     gs_slots: Option<Result<Vec<InterfaceSlot>, String>>,
-    /// `vs` is a `MeshEXT` module (NGG); `fs` may be empty (depth-only).
-    mesh: bool,
+    /// `vs` is a `MeshEXT` module (NGG) when this is a mesh stage; `fs` may be empty then
+    /// (depth-only).
+    first: FirstStage,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -370,7 +371,7 @@ struct CompiledKey {
     vs_sig: (u64, u64, usize),
     fs_sig: (u64, u64, usize),
     state: GraphicsState,
-    mesh: bool,
+    first: FirstStage,
     topology: vk::PrimitiveTopology,
     rect_list: bool,
     early_z: bool,
@@ -460,21 +461,15 @@ impl ShaderPipelineCache {
         let has_fs = !fs_spirv.is_empty();
         self.insert_program(
             pso_key,
-            Program { pair: StoredPair::Strong(Arc::new(vs_spirv), Arc::new(fs_spirv)), has_fs, vs_sig, fs_sig, state, gs_slots: None, mesh: false },
+            Program { pair: StoredPair::Strong(Arc::new(vs_spirv), Arc::new(fs_spirv)), has_fs, vs_sig, fs_sig, state, gs_slots: None, first: FirstStage::Vertex },
         );
     }
 
     /// Register (or replace) a mesh pipeline for `pso_key`: a `MeshEXT` module and an optional
     /// fragment module (empty = no fragment stage, depth-only passes). Drawn by
     /// `RecordedCmd::DrawMeshTasks*`; the topology of the draw is ignored.
-    pub fn insert_mesh_with_state(&mut self, pso_key: usize, ms_spirv: Vec<u32>, fs_spirv: Vec<u32>, state: GraphicsState) {
-        let vs_sig = spirv_sig(&ms_spirv);
-        let fs_sig = spirv_sig(&fs_spirv);
-        let has_fs = !fs_spirv.is_empty();
-        self.insert_program(
-            pso_key,
-            Program { pair: StoredPair::Strong(Arc::new(ms_spirv), Arc::new(fs_spirv)), has_fs, vs_sig, fs_sig, state, gs_slots: None, mesh: true },
-        );
+    pub fn insert_mesh_with_state(&mut self, pso_key: usize, ms_spirv: Vec<u32>, fs_spirv: Vec<u32>, state: GraphicsState, mesh: MeshStage) {
+        self.insert_program_shared(pso_key, &Arc::new(ms_spirv), &Arc::new(fs_spirv), state, FirstStage::Mesh(mesh), None);
     }
 
     /// Fixed-function state registered for `pso_key` (trace output, m6 p3f).
@@ -484,40 +479,35 @@ impl ShaderPipelineCache {
 
     /// Whether `pso_key` is a registered mesh pipeline.
     pub fn is_mesh(&self, pso_key: usize) -> bool {
-        self.sources.get(&pso_key).is_some_and(|p| p.mesh)
+        self.sources.get(&pso_key).is_some_and(|p| p.first.is_mesh())
     }
 
     /// Whether `pso_key` is a registered vertex-only (depth/stencil-only, no fragment stage)
     /// graphics pipeline.
     pub fn is_vs_only(&self, pso_key: usize) -> bool {
-        self.sources.get(&pso_key).is_some_and(|p| !p.mesh && !p.has_fs)
+        self.sources.get(&pso_key).is_some_and(|p| !p.first.is_mesh() && !p.has_fs)
     }
 
     /// Number of built `VkPipeline`s belonging to vertex-only graphics PSOs.
     pub fn vs_only_built_len(&self) -> usize {
-        self.compiled_pipelines.keys().filter(|k| !k.mesh && k.fs_sig.2 == 0).count()
+        self.compiled_pipelines.keys().filter(|k| !k.first.is_mesh() && k.fs_sig.2 == 0).count()
     }
 
     pub fn force_early_z_built_len(&self) -> usize {
         self.pipelines.keys().filter(|k| k.force_early_z).count()
     }
 
-    /// Register (or replace) a program whose modules are shared with the caller (no copy):
-    /// `mesh` = `vs` is a `MeshEXT` module.
-    pub fn insert_shared(&mut self, pso_key: usize, vs: Arc<Vec<u32>>, fs: Arc<Vec<u32>>, state: GraphicsState, mesh: bool) {
-        self.insert_shared_weak(pso_key, &vs, &fs, state, mesh, None);
-    }
-
-    /// Register (or replace) a program backed by weak `Arc`s + a lazy disk reloader when
+    /// Register (or replace) a program whose first stage is `first` (a mesh stage carries the
+    /// compiled artifact's subgroup size), backed by weak `Arc`s + a lazy disk reloader when
     /// `reload` is `Some` (dropping ~1.5 GiB of resident SPIR-V once builds complete), or strong
     /// `Arc`s when `reload` is `None`.
-    pub fn insert_shared_weak(
+    pub fn insert_program_shared(
         &mut self,
         pso_key: usize,
         vs: &Arc<Vec<u32>>,
         fs: &Arc<Vec<u32>>,
         state: GraphicsState,
-        mesh: bool,
+        first: FirstStage,
         reload: Option<SpirvPairReloader>,
     ) {
         let vs_sig = spirv_sig(vs);
@@ -527,7 +517,7 @@ impl ShaderPipelineCache {
             Some(reload) => StoredPair::Weak { vs: Arc::downgrade(vs), fs: Arc::downgrade(fs), reload },
             None => StoredPair::Strong(Arc::clone(vs), Arc::clone(fs)),
         };
-        self.insert_program(pso_key, Program { pair, has_fs, vs_sig, fs_sig, state, gs_slots: None, mesh });
+        self.insert_program(pso_key, Program { pair, has_fs, vs_sig, fs_sig, state, gs_slots: None, first });
     }
 
     fn insert_program(&mut self, pso_key: usize, prog: Program) {
@@ -579,7 +569,7 @@ impl ShaderPipelineCache {
         pass: &PassFormats,
         force_early_z: bool,
     ) -> Lookup {
-        let (mesh, has_fs) = self.sources.get(&pso).map_or((false, false), |p| (p.mesh, p.has_fs));
+        let (mesh, has_fs) = self.sources.get(&pso).map_or((false, false), |p| (p.first.is_mesh(), p.has_fs));
         let (topology, rect_list) = if mesh {
             (vk::PrimitiveTopology::TRIANGLE_LIST, false)
         } else {
@@ -611,7 +601,7 @@ impl ShaderPipelineCache {
         let ckey = {
             let Some(prog) = self.sources.get(&pso) else { return Lookup::Unavailable };
             let cstate = if use_eds { pipeline::canonical_eds_state(&prog.state) } else { prog.state };
-            let ctopo = if use_eds && !prog.mesh && !rect_list {
+            let ctopo = if use_eds && !prog.first.is_mesh() && !rect_list {
                 pipeline::canonical_topology(topology)
             } else {
                 topology
@@ -621,7 +611,7 @@ impl ShaderPipelineCache {
                 vs_sig: prog.vs_sig,
                 fs_sig: prog.fs_sig,
                 state: cstate,
-                mesh: prog.mesh,
+                first: prog.first,
                 topology: ctopo,
                 rect_list,
                 early_z,
@@ -681,9 +671,9 @@ impl ShaderPipelineCache {
             fs,
             gs,
             state: ckey.state,
-            mesh: prog.mesh,
+            first: prog.first,
             force_early_z: ckey.early_z,
-            label: format!("pso=0x{pso:x} {:?} rect={rect_list} mesh={} earlyz={}", ckey.topology, prog.mesh, ckey.early_z),
+            label: format!("pso=0x{pso:x} {:?} rect={rect_list} mesh={} earlyz={}", ckey.topology, prog.first.is_mesh(), ckey.early_z),
         };
         let t = if log {
             if !force_early_z {
@@ -729,7 +719,7 @@ impl ShaderPipelineCache {
             }
             Ok(p) => self.retired.push(p),
             Err(e) if current => {
-                eprintln!("[hamlet-vk] compiled pipeline ({:?}, rect={}, mesh={}) failed: {e}", ckey.topology, ckey.rect_list, ckey.mesh);
+                eprintln!("[hamlet-vk] compiled pipeline ({:?}, rect={}, mesh={}) failed: {e}", ckey.topology, ckey.rect_list, ckey.first.is_mesh());
                 self.compiled_failed.insert(ckey);
                 for k in waiting {
                     self.failed.insert(k);
@@ -9850,7 +9840,7 @@ mod p0_p1_tests {
         });
 
         let mut cache = ShaderPipelineCache::default();
-        cache.insert_shared_weak(0x1234, &vs_arc, &fs_arc, GraphicsState::default(), false, Some(reload));
+        cache.insert_program_shared(0x1234, &vs_arc, &fs_arc, GraphicsState::default(), FirstStage::Vertex, Some(reload));
         drop(vs_arc);
         drop(fs_arc);
         assert_eq!(vs_weak.strong_count(), 0);

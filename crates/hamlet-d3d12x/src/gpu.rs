@@ -18,7 +18,8 @@
 
 use crate::sys::HostAlloc;
 pub use crate::native_compile::{
-    ComputeRegs, NGG_DEFAULT_RSRC, NGG_LDS_BYTES, USER_SGPRS, compile_native_compute, compile_native_mesh_at, compile_native_pair, compile_native_pair_at,
+    ComputeRegs, ComputeSpirv, NGG_DEFAULT_RSRC, NGG_LDS_BYTES, ProgramSpirv, USER_SGPRS, compile_native_compute, compile_native_mesh_at, compile_native_pair,
+    compile_native_pair_at,
 };
 use hamlet_vk::{AliasRegion, BlendState, GraphicsState, GuestAliasSpace, RenderTargetDesc, StencilFace, VertexBufferView};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2977,10 +2978,30 @@ impl CachedSpirv {
     }
 }
 
+/// A compiled compute program shared by every PSO that uses it, with the
+/// `requiredSubgroupSize` its pipeline must request.
+#[derive(Debug, Clone)]
+pub struct CompiledCompute {
+    pub spirv: Arc<Vec<u32>>,
+    pub subgroup_size: u32,
+}
+
+impl From<ComputeSpirv> for CompiledCompute {
+    fn from(c: ComputeSpirv) -> Self {
+        Self { spirv: Arc::new(c.spirv), subgroup_size: c.subgroup_size }
+    }
+}
+
+impl CompiledCompute {
+    fn cache_slot(r: &Result<Self, String>, disk_backed: bool) -> Result<(CachedSpirv, u32), String> {
+        r.as_ref().map(|c| (CachedSpirv::store(&c.spirv, disk_backed), c.subgroup_size)).map_err(|e| e.clone())
+    }
+}
+
 /// Compute compile results by `(cs hash, registers, code_va, codegen_variant)`.
 #[derive(Default)]
 pub struct ComputeCompileCache {
-    map: Mutex<HashMap<(u64, ComputeRegs, Option<u64>, u64), Result<CachedSpirv, String>>>,
+    map: Mutex<HashMap<(u64, ComputeRegs, Option<u64>, u64), Result<(CachedSpirv, u32), String>>>,
     pub compiles: AtomicU64,
     pub failures: AtomicU64,
     /// Compiles that were given a code VA (the code contains `s_getpc_b64`).
@@ -2993,27 +3014,29 @@ impl ComputeCompileCache {
     /// `code_va`: guest VA of the code; only used (and only part of the key) when the code
     /// contains `s_getpc_b64`.
     pub fn get_or_compile(&self, prog: &NativeCompute, regs: &ComputeRegs, code_va: Option<u64>) -> Result<Arc<Vec<u32>>, String> {
-        self.get_or_compile_for_sparse(prog, regs, code_va, hamlet_spv::sparse_va_enabled())
+        self.get_or_compile_compute(prog, regs, code_va, hamlet_spv::sparse_va_enabled()).map(|c| c.spirv)
     }
 
-    /// [`Self::get_or_compile`] pinned to an explicit `sparse_va` snapshot so concurrent mode
-    /// switches cannot mix codegen mode, cache key, or on-disk `spirv_disk` pack ID.
-    pub fn get_or_compile_for_sparse(
+    /// [`Self::get_or_compile`] pinned to an explicit `sparse_va` snapshot (so concurrent mode
+    /// switches cannot mix codegen mode, cache key, or on-disk `spirv_disk` pack ID), with the
+    /// subgroup size the pipeline must request (persisted in the on-disk record, so a disk hit
+    /// returns the compiled value).
+    pub fn get_or_compile_compute(
         &self,
         prog: &NativeCompute,
         regs: &ComputeRegs,
         code_va: Option<u64>,
         sparse_va: bool,
-    ) -> Result<Arc<Vec<u32>>, String> {
+    ) -> Result<CompiledCompute, String> {
         let code_va = code_va.filter(|&v| v != 0 && prog.cs_uses_getpc);
         let variant = hamlet_spv::codegen_variant_for_sparse_va(sparse_va);
         let pack_id = crate::spirv_disk::compiler_id_for_variant(variant);
         let key = (prog.cs_hash, *regs, code_va, variant);
         if let Some(entry) = self.map.lock().unwrap().get(&key) {
             match entry {
-                Ok(c) => {
-                    if let Some(a) = c.upgrade() {
-                        return Ok(a);
+                Ok((c, subgroup_size)) => {
+                    if let Some(spirv) = c.upgrade() {
+                        return Ok(CompiledCompute { spirv, subgroup_size: *subgroup_size });
                     }
                 }
                 Err(e) => return Err(e.clone()),
@@ -3038,9 +3061,8 @@ impl ComputeCompileCache {
         let hit = if probed { None } else { crate::spirv_disk::lookup_for_compiler_id(pack_id, &disk_key) };
         if let Some(e) = hit {
             self.disk_hits.fetch_add(1, Ordering::Relaxed);
-            let r = e.and_then(|mut m| m.pop().ok_or_else(|| "empty disk record".to_string())).map(Arc::new);
-            let stored = r.as_ref().map(|a| CachedSpirv::store(a, disk_backed)).map_err(|e| e.clone());
-            self.map.lock().unwrap().insert(key, stored);
+            let r = e.and_then(crate::spirv_disk::Record::into_compute).map(CompiledCompute::from);
+            self.map.lock().unwrap().insert(key, CompiledCompute::cache_slot(&r, disk_backed));
             return r;
         }
         self.compiles.fetch_add(1, Ordering::Relaxed);
@@ -3048,18 +3070,17 @@ impl ComputeCompileCache {
             self.with_code_va.fetch_add(1, Ordering::Relaxed);
         }
         let r = prog
-            .with_blobs(|cs, _, _, _| crate::native_compile::compile_native_compute_with_sparse(cs, regs, code_va, Some(sparse_va)))
-            .unwrap_or_else(|| Err("compute bytecode released".to_string()))
-            .map(Arc::new);
+            .with_blobs(|cs, _, _, _| crate::native_compile::compile_native_compute_spirv(cs, regs, code_va, Some(sparse_va)))
+            .unwrap_or_else(|| Err("compute bytecode released".to_string()));
         if !probed {
-            crate::spirv_disk::store_for_compiler_id(pack_id, disk_key, &r.as_ref().map(|w| vec![w.to_vec()]).map_err(|e| e.clone()));
+            crate::spirv_disk::store_for_compiler_id(pack_id, disk_key, &r.as_ref().map(crate::spirv_disk::Record::of_compute).map_err(|e| e.clone()));
         }
+        let r = r.map(CompiledCompute::from);
         if let Err(e) = &r {
             self.failures.fetch_add(1, Ordering::Relaxed);
             eprintln!("[hamlet-d3d12x] native compute shader {:016x} skipped: {e}", prog.cs_hash);
         }
-        let stored = r.as_ref().map(|a| CachedSpirv::store(a, disk_backed)).map_err(|e| e.clone());
-        self.map.lock().unwrap().insert(key, stored);
+        self.map.lock().unwrap().insert(key, CompiledCompute::cache_slot(&r, disk_backed));
         r
     }
 
@@ -3157,7 +3178,7 @@ pub fn compile_program(
     ps_col_format: u32,
     ps_mask_export: bool,
 ) -> Result<(Vec<u32>, Vec<u32>), String> {
-    compile_program_with_sparse(
+    compile_program_spirv(
         vs,
         ps,
         mesh,
@@ -3170,12 +3191,14 @@ pub fn compile_program(
         ps_mask_export,
         None,
     )
+    .map(ProgramSpirv::into_pair)
 }
 
-/// [`compile_program`] pinned to an explicit per-job `sparse_va` snapshot so both VS/Mesh and PS
-/// stages always compile under the exact same VA lowering mode.
+/// [`compile_program`] pinned to an explicit per-job `sparse_va` snapshot (so both VS/Mesh and PS
+/// stages always compile under the exact same VA lowering mode), with the first stage's subgroup
+/// size.
 #[allow(clippy::too_many_arguments)]
-pub fn compile_program_with_sparse(
+pub fn compile_program_spirv(
     vs: &[u8],
     ps: &[u8],
     mesh: bool,
@@ -3187,15 +3210,15 @@ pub fn compile_program_with_sparse(
     ps_col_format: u32,
     ps_mask_export: bool,
     sparse_va: Option<bool>,
-) -> Result<(Vec<u32>, Vec<u32>), String> {
+) -> Result<ProgramSpirv, String> {
     use hamlet_ir::{CompileOptions, ShaderAbi, ShaderStage};
     let ena = effective_ps_input_ena(ps_input_ena);
     let col_fmt = if hamlet_ir::col_format_needs_special_export(ps_col_format) { ps_col_format } else { 0 };
     if ena == 0x2 && ps_wave32.is_none() && col_fmt == 0 && !ps_mask_export {
         return if mesh {
-            crate::native_compile::compile_native_mesh_at_with_sparse(vs, ps, ngg_rsrc, vs_va, ps_va, sparse_va)
+            crate::native_compile::compile_native_mesh_spirv(vs, ps, ngg_rsrc, vs_va, ps_va, sparse_va)
         } else {
-            crate::native_compile::compile_native_pair_at_with_sparse(vs, ps, vs_va, ps_va, sparse_va)
+            crate::native_compile::compile_native_pair_spirv(vs, ps, vs_va, ps_va, sparse_va)
         };
     }
     let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
@@ -3214,7 +3237,7 @@ pub fn compile_program_with_sparse(
             sparse_va,
             ..Default::default()
         };
-        hamlet_spv::compile_rdna_to_spirv(&vs_w, &o).map_err(|e| format!("GS(mesh): {e}"))?.spirv
+        hamlet_spv::compile_rdna_to_spirv(&vs_w, &o).map_err(|e| format!("GS(mesh): {e}"))?
     } else {
         let o = CompileOptions {
             abi: Some(ShaderAbi::from_pgm_rsrc(ShaderStage::Vertex, 0, USER_SGPRS << 1, false)),
@@ -3225,7 +3248,7 @@ pub fn compile_program_with_sparse(
             ..Default::default()
         };
         let o = CompileOptions { probe: crate::native_compile::probe_for(vs), ..o };
-        hamlet_spv::compile_rdna_to_spirv(&vs_w, &o).map_err(|e| format!("VS: {e}"))?.spirv
+        hamlet_spv::compile_rdna_to_spirv(&vs_w, &o).map_err(|e| format!("VS: {e}"))?
     };
     let pixel = if ps_w.is_empty() {
         Vec::new()
@@ -3246,16 +3269,54 @@ pub fn compile_program_with_sparse(
         }
         compiled.spirv
     };
-    Ok((first, pixel))
+    Ok(ProgramSpirv { first: first.spirv, pixel, subgroup_size: first.subgroup_size })
 }
 /// The two modules of a compiled program, shared by every PSO and pipeline that uses them.
 pub type CompiledPair = (Arc<Vec<u32>>, Arc<Vec<u32>>);
+
+/// The `MeshEXT` stage of an NGG program lowered by `hamlet-spv`: [`hamlet_ir::MESH_LOCAL_SIZE`]
+/// wide, requesting `subgroup_size` (`hamlet_spv::CompiledShader::subgroup_size`).
+pub const fn ngg_mesh_stage(subgroup_size: u32) -> hamlet_vk::MeshStage {
+    hamlet_vk::MeshStage { local_x: hamlet_ir::MESH_LOCAL_SIZE, subgroup_size }
+}
+
+/// An NGG mesh stage as `hamlet-spv` lowers every Mesh GS ([`hamlet_spv::MESH_SUBGROUP_SIZE`]),
+/// for callers registering SPIR-V directly instead of a compiled artifact.
+pub const NGG_MESH: hamlet_vk::MeshStage = ngg_mesh_stage(hamlet_spv::MESH_SUBGROUP_SIZE);
+
+/// First stage of a compiled program: the NGG mesh stage requesting `subgroup_size`, or a
+/// vertex stage.
+pub const fn first_stage(mesh: bool, subgroup_size: u32) -> hamlet_vk::FirstStage {
+    if mesh { hamlet_vk::FirstStage::Mesh(ngg_mesh_stage(subgroup_size)) } else { hamlet_vk::FirstStage::Vertex }
+}
+
+/// A compiled graphics or NGG program with the `requiredSubgroupSize` of its first stage
+/// (the mesh stage of an NGG program; 0 for a vertex stage).
+#[derive(Debug, Clone)]
+pub struct CompiledProgram {
+    pub pair: CompiledPair,
+    pub subgroup_size: u32,
+}
+
+impl From<ProgramSpirv> for CompiledProgram {
+    fn from(p: ProgramSpirv) -> Self {
+        Self { pair: (Arc::new(p.first), Arc::new(p.pixel)), subgroup_size: p.subgroup_size }
+    }
+}
+
+impl CompiledProgram {
+    fn cache_slot(r: &Result<Self, String>, disk_backed: bool) -> Result<(CachedSpirv, CachedSpirv, u32), String> {
+        r.as_ref()
+            .map(|c| (CachedSpirv::store(&c.pair.0, disk_backed), CachedSpirv::store(&c.pair.1, disk_backed), c.subgroup_size))
+            .map_err(|e| e.clone())
+    }
+}
 
 /// Compile results by `(vs hash, ps hash ^ salt, vs_va, ps_va, codegen_variant)`: identical
 /// shaders compile once per codegen variant (isolating sparse VA vs legacy PT modules).
 #[derive(Default)]
 pub struct CompileCache {
-    map: Mutex<HashMap<(u64, u64, Option<u64>, Option<u64>, u64), Result<(CachedSpirv, CachedSpirv), String>>>,
+    map: Mutex<HashMap<(u64, u64, Option<u64>, Option<u64>, u64), Result<(CachedSpirv, CachedSpirv, u32), String>>>,
     pub compiles: AtomicU64,
     pub with_code_va: AtomicU64,
     /// Results read from the on-disk SPIR-V cache instead of compiling.
@@ -3268,18 +3329,20 @@ pub struct CompileCache {
 impl CompileCache {
     /// `vs_va` / `ps_va`: guest code VAs, used (and keyed) only for code with `s_getpc_b64`.
     pub fn get_or_compile(&self, prog: &NativeProgram, vs_va: Option<u64>, ps_va: Option<u64>) -> Result<CompiledPair, String> {
-        self.get_or_compile_for_sparse(prog, vs_va, ps_va, hamlet_spv::sparse_va_enabled())
+        self.get_or_compile_program(prog, vs_va, ps_va, hamlet_spv::sparse_va_enabled()).map(|c| c.pair)
     }
 
-    /// [`Self::get_or_compile`] pinned to an explicit `sparse_va` snapshot so concurrent mode
-    /// switches cannot mix VS/PS lowering modes, cache keys, or on-disk `spirv_disk` pack IDs.
-    pub fn get_or_compile_for_sparse(
+    /// [`Self::get_or_compile`] pinned to an explicit `sparse_va` snapshot (so concurrent mode
+    /// switches cannot mix VS/PS lowering modes, cache keys, or on-disk `spirv_disk` pack IDs),
+    /// with the first stage's subgroup size (persisted in the on-disk record, so a disk hit
+    /// returns the compiled value).
+    pub fn get_or_compile_program(
         &self,
         prog: &NativeProgram,
         vs_va: Option<u64>,
         ps_va: Option<u64>,
         sparse_va: bool,
-    ) -> Result<CompiledPair, String> {
+    ) -> Result<CompiledProgram, String> {
         let vs_va = vs_va.filter(|&v| v != 0 && prog.vs_uses_getpc);
         let ps_va = ps_va.filter(|&v| v != 0 && prog.ps_uses_getpc);
         let salt = ps_compile_salt(prog.ps_input_ena, prog.ps_wave32, prog.ps_col_format, prog.ps_mask_export);
@@ -3288,9 +3351,9 @@ impl CompileCache {
         let key = (prog.vs_hash, prog.ps_hash ^ salt, vs_va, ps_va, variant);
         if let Some(entry) = self.map.lock().unwrap().get(&key) {
             match entry {
-                Ok((v, p)) => {
+                Ok((v, p, subgroup_size)) => {
                     if let (Some(va), Some(pa)) = (v.upgrade(), p.upgrade()) {
-                        return Ok((va, pa));
+                        return Ok(CompiledProgram { pair: (va, pa), subgroup_size: *subgroup_size });
                     }
                 }
                 Err(e) => return Err(e.clone()),
@@ -3303,15 +3366,8 @@ impl CompileCache {
             .and_then(|dk| crate::spirv_disk::lookup_for_compiler_id(pack_id, dk));
         if let Some(e) = hit {
             self.disk_hits.fetch_add(1, Ordering::Relaxed);
-            let r = e.and_then(|mut m| match (m.len(), m.pop(), m.pop()) {
-                (2, Some(ps), Some(vs)) => Ok((Arc::new(vs), Arc::new(ps))),
-                _ => Err("malformed disk record".to_string()),
-            });
-            let stored = r
-                .as_ref()
-                .map(|(v, p)| (CachedSpirv::store(v, disk_backed), CachedSpirv::store(p, disk_backed)))
-                .map_err(|e| e.clone());
-            self.map.lock().unwrap().insert(key, stored);
+            let r = e.and_then(crate::spirv_disk::Record::into_program).map(CompiledProgram::from);
+            self.map.lock().unwrap().insert(key, CompiledProgram::cache_slot(&r, disk_backed));
             return r;
         }
         self.compiles.fetch_add(1, Ordering::Relaxed);
@@ -3323,7 +3379,7 @@ impl CompileCache {
         }
         let r = prog
             .with_bytecode(|vs, ps| {
-                compile_program_with_sparse(
+                compile_program_spirv(
                     vs,
                     ps,
                     prog.mesh,
@@ -3337,26 +3393,18 @@ impl CompileCache {
                     Some(sparse_va),
                 )
             })
-            .unwrap_or_else(|| Err("graphics bytecode released".to_string()))
-            .map(|(v, p)| (Arc::new(v), Arc::new(p)));
+            .unwrap_or_else(|| Err("graphics bytecode released".to_string()));
         if prog.mesh && r.is_err() {
             self.mesh_failures.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(dk) = disk_key {
-            crate::spirv_disk::store_for_compiler_id(
-                pack_id,
-                dk,
-                &r.as_ref().map(|p| vec![p.0.to_vec(), p.1.to_vec()]).map_err(|e| e.clone()),
-            );
+            crate::spirv_disk::store_for_compiler_id(pack_id, dk, &r.as_ref().map(crate::spirv_disk::Record::of_program).map_err(|e| e.clone()));
         }
+        let r = r.map(CompiledProgram::from);
         if let Err(e) = &r {
             eprintln!("[hamlet-d3d12x] native shader pair {:016x}/{:016x} failed to compile: {e}", prog.vs_hash, prog.ps_hash);
         }
-        let stored = r
-            .as_ref()
-            .map(|(v, p)| (CachedSpirv::store(v, disk_backed), CachedSpirv::store(p, disk_backed)))
-            .map_err(|e| e.clone());
-        self.map.lock().unwrap().insert(key, stored);
+        self.map.lock().unwrap().insert(key, CompiledProgram::cache_slot(&r, disk_backed));
         r
     }
 

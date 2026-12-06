@@ -388,7 +388,7 @@ impl SpvBuilder {
         use ScalarAlu1Op::*;
         match op {
             WqmB64 | WqmB32 => {
-                if op == WqmB64 && self.split_u32_masks() && !self.wave32 && !self.single_lane {
+                if op == WqmB64 && self.pair_u32_masks() && !self.single_lane {
                     let (lo, hi) = self.read_scalar64_pair(src0);
                     let r_lo = self.wqm32(lo);
                     let r_hi = self.wqm32(hi);
@@ -420,7 +420,7 @@ impl SpvBuilder {
                 }
             }
             BrevB64 => {
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let (lo, hi) = self.read_scalar64_pair(src0);
                     let rlo = self.op1(OP_BIT_REVERSE, self.ty_u32, hi);
                     let rhi = self.op1(OP_BIT_REVERSE, self.ty_u32, lo);
@@ -496,7 +496,7 @@ impl SpvBuilder {
             }
             FlbitI32B64 => {
                 // Leading zeros of the 64-bit source; -1 for zero.
-                let (lo, hi) = if self.split_u32_masks() && !self.wave32 {
+                let (lo, hi) = if self.pair_u32_masks() {
                     self.read_scalar64_pair(src0)
                 } else {
                     let v = self.read_operand_u64(src0);
@@ -582,7 +582,7 @@ impl SpvBuilder {
                     }
                     return Ok(());
                 }
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let not32 = |b: &mut Self, x: u32| b.op1(OP_NOT, b.ty_u32, x);
                     let apply32 = |b: &mut Self, src: u32, old: u32| -> Result<u32, EmitError> {
                         Ok(match op {
@@ -819,7 +819,7 @@ impl SpvBuilder {
                 }
             }
             Bitcmp0B64 | Bitcmp1B64 => {
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let (a_lo, a_hi) = self.read_scalar64_pair(src0);
                     let b = self.read_operand_u32(src1);
                     let idx = self.u32_and_const(b, 63);
@@ -851,8 +851,9 @@ impl SpvBuilder {
                     }
                 }
             }
+            CmpEqU64 | CmpLgU64 if let Some(c) = self.own_half_cmp_u64(src0, src1, op == CmpEqU64) => c,
             CmpEqU64 | CmpLgU64 => {
-                if self.split_u32_masks() && !self.wave32 {
+                if self.pair_u32_masks() {
                     let (a_lo, a_hi) = self.read_scalar64_pair(src0);
                     let (b_lo, b_hi) = self.read_scalar64_pair(src1);
                     if op == CmpEqU64 {
@@ -1504,38 +1505,6 @@ impl SpvBuilder {
         Ok(())
     }
 
-    /// Ballot `result` over the active lanes into `dst`, or AND it into EXEC for `cmpx`.
-    fn write_cmp_mask(&mut self, cmpx: bool, dst: ScalarDst, result: u32) {
-        let active = self.emit_lane_active();
-        let pred = self.op2(OP_LOGICAL_AND, self.ty_bool, active, result);
-        if self.u32_masks() {
-            let mask32 = self.ballot_mask_u32(pred);
-            if cmpx {
-                self.set_exec_u32(mask32);
-            } else {
-                self.write_sdst_u32(dst, mask32);
-            }
-            return;
-        }
-        if self.split_u32_masks() {
-            let (lo, hi) = self.ballot_mask_pair(pred);
-            if cmpx {
-                // The ballot already excludes inactive lanes, so it is the new EXEC.
-                self.set_exec_pair(lo, hi);
-            } else {
-                self.write_scalar64_pair(dst, lo, hi);
-            }
-            return;
-        }
-        let mask = self.ballot_mask(pred);
-        if cmpx {
-            // The ballot already excludes inactive lanes, so it is the new EXEC.
-            self.set_exec(mask);
-        } else {
-            self.write_lane_mask(dst, mask);
-        }
-    }
-
     // ------------------------------------------------------------------------------------
     // SDWA
     // ------------------------------------------------------------------------------------
@@ -1849,31 +1818,7 @@ impl SpvBuilder {
         let mut valid = in_bounds;
         if !fi {
             // Without fetch-inactive the source lane must be enabled in EXEC.
-            let live = if self.u32_masks() {
-                let exec32 = self.load_exec_u32();
-                let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, exec32, src_lane);
-                let bit = self.u32_and_const(sh, 1);
-                let c0 = self.const_u32(0);
-                self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-            } else if self.split_u32_masks() {
-                let (lo, hi) = self.load_exec_pair();
-                let c32 = self.const_u32(32);
-                let in_hi = self.op2(OP_U_GREATER_THAN_EQUAL, self.ty_bool, src_lane, c32);
-                let word = self.select(self.ty_u32, in_hi, hi, lo);
-                let bit_pos = self.u32_and_const(src_lane, 31);
-                let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, word, bit_pos);
-                let bit = self.u32_and_const(sh, 1);
-                let c0 = self.const_u32(0);
-                self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-            } else {
-                let exec = self.load_exec_u64();
-                let src64 = self.zext64(src_lane);
-                let sh = self.op2(OP_SHIFT_RIGHT_LOGICAL, self.ty_u64, exec, src64);
-                let c1 = self.const_u64(1);
-                let bit = self.op2(OP_BITWISE_AND, self.ty_u64, sh, c1);
-                let c0 = self.const_u64(0);
-                self.op2(OP_I_NOT_EQUAL, self.ty_bool, bit, c0)
-            };
+            let live = self.exec_lane_bit_at(src_lane);
             valid = Some(match valid {
                 Some(v) => self.op2(OP_LOGICAL_AND, self.ty_bool, v, live),
                 None => live,

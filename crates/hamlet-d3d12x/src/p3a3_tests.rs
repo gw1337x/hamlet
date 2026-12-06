@@ -119,7 +119,7 @@ fn vulkan_live_ngg_mesh_draw_indirect_renders() {
     presenter.import_host_memory(&vk, host, align).expect("import");
     const PSO: usize = 0x5000_4e47;
     let state = hamlet_vk::GraphicsState { blend: hamlet_vk::BlendState::OPAQUE, cull_mode: 1, ..Default::default() };
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO, ms, fs, state);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO, ms, fs, state, crate::gpu::NGG_MESH);
     assert!(presenter.pipeline_cache_mut().is_mesh(PSO));
     let target = RenderTargetDesc { key: 0x7a7a, width: 64, height: 64, dxgi_format: 28, srv_index: 0, is_depth: false, ..Default::default() };
     presenter.register_target(&vk, &target).expect("target");
@@ -245,7 +245,7 @@ fn vulkan_live_ngg_mesh_ps_reads_user_sgprs_from_s8() {
     presenter.import_host_memory(&vk, host, align).expect("import");
     const PSO: usize = 0x5000_5338;
     let state = hamlet_vk::GraphicsState { blend: hamlet_vk::BlendState::OPAQUE, cull_mode: 1, ..Default::default() };
-    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO, ms, fs, state);
+    presenter.pipeline_cache_mut().insert_mesh_with_state(PSO, ms, fs, state, crate::gpu::NGG_MESH);
     let target = RenderTargetDesc { key: 0x7a7b, width: 64, height: 64, dxgi_format: 28, srv_index: 0, is_depth: false, ..Default::default() };
     presenter.register_target(&vk, &target).expect("target");
 

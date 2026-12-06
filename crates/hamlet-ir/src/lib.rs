@@ -1,4 +1,12 @@
 mod abi;
+mod mesh_plan;
+mod narrow;
+
+pub use mesh_plan::{
+    AllocHoist, AllocPrefixBinOp, AllocPrefixOp, BarrierPhase, MeshExportPlan, SENDMSG_GS_ALLOC_REQ,
+    StagedReason, alloc_hoists, alloc_prefix_op, barrier_phases, is_gs_alloc_req,
+    is_mesh_output_export, is_pure_alloc_prefix_op, mesh_export_plan,
+};
 
 pub use abi::{
     FloatMode, MAX_ABI_USER_SGPRS, MESH_LDS_LIMIT_BYTES, MESH_LOCAL_SIZE, MESH_PS_USER_SGPR_BASE,
@@ -6,6 +14,9 @@ pub use abi::{
     SPI_SHADER_32_R, SPI_SHADER_FP16_ABGR, SPI_SHADER_SINT16_ABGR, SPI_SHADER_SNORM16_ABGR,
     SPI_SHADER_UINT16_ABGR, SPI_SHADER_UNORM16_ABGR, SPI_SHADER_ZERO, ShaderAbi, ShaderStage,
     col_format_needs_special_export,
+};
+pub use narrow::{
+    NarrowReport, NarrowRule, NarrowVerdict, NarrowViolation, can_narrow_wave32, narrow_wave32_report,
 };
 
 use hamlet_rdna::{DecodedInst, ExpTarget, Inst, InterpOp, Operand, Program, ScalarDst};
@@ -123,6 +134,17 @@ pub struct BasicBlock {
     pub fallthrough: Option<u32>,
     /// Branch target basic block ID if block ends with a branch instruction.
     pub branch_target: Option<u32>,
+}
+
+impl BasicBlock {
+    /// Distinct successor block indices below `n_blocks`: the fall-through, then the branch
+    /// target (`.rev()` gives branch target first). The one CFG edge rule shared by every
+    /// analysis (`mesh_plan`, `narrow`, `hamlet-spv` structuring).
+    pub fn successors(&self, n_blocks: usize) -> impl DoubleEndedIterator<Item = usize> + use<> {
+        let fall = self.fallthrough.map(|t| t as usize).filter(|&t| t < n_blocks);
+        let target = self.branch_target.map(|t| t as usize).filter(|&t| t < n_blocks && Some(t) != fall);
+        [fall, target].into_iter().flatten()
+    }
 }
 
 /// Analyzed and lowered intermediate representation ready for SPIR-V 1.6 emission.

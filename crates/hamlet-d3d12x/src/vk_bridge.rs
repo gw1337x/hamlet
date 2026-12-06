@@ -70,6 +70,20 @@ pub fn resolve_and_sync_sparse_va_mode(
     active
 }
 
+/// Snapshot into `hamlet-spv` whether the device lets compute pipelines require subgroup size
+/// 32 (M7-V3 **Wave32 Narrowing** is `HAMLET_NARROW_WAVE32`, default on, ANDed with it). Call before any
+/// compile or cache-key use, like [`resolve_and_sync_sparse_va_mode`]. When narrowing is
+/// requested but unsupported, compute stays Wave64 and one line is logged.
+pub fn sync_narrow_wave32_capability(compute_subgroup32: bool) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    hamlet_spv::set_narrow_wave32_compute_capability(Some(compute_subgroup32));
+    if hamlet_spv::narrow_wave32_requested() && !compute_subgroup32 && !LOGGED.swap(true, Ordering::AcqRel) {
+        eprintln!(
+            "[hamlet] HAMLET_NARROW_WAVE32 is on but compute pipelines cannot require subgroup size 32 on this device: Wave32 Narrowing off (Wave64)"
+        );
+    }
+}
+
 struct SyncSubUs {
     ex: AtomicU64,
     ww: AtomicU64,
@@ -702,7 +716,7 @@ struct PendingProgram {
     vs: Arc<Vec<u32>>,
     fs: Arc<Vec<u32>>,
     state: GraphicsState,
-    mesh: bool,
+    first: hamlet_vk::FirstStage,
     /// Recorded passes of the program: their pipelines are queued at registration.
     variants: Vec<crate::recipes::Variant>,
     /// On-disk SPIR-V cache key for lazy reload after dropping resident SPIR-V `Arc`s.
@@ -716,6 +730,7 @@ struct PendingCompute {
     pso: usize,
     spirv: Arc<Vec<u32>>,
     local_x: u32,
+    /// `requiredSubgroupSize` of the compute stage (from the compiled artifact).
     wave: u32,
     disk_key: Option<crate::spirv_disk::Key>,
     /// Sparse VA mode `spirv` was compiled with (`None` = direct test-registered SPIR-V).
@@ -746,8 +761,8 @@ impl StoredCompute {
         match self {
             Self::Strong(a) => Some(Arc::clone(a)),
             Self::Weak { weak, disk_key, pack_id } => weak.upgrade().or_else(|| {
-                let mut mods = crate::spirv_disk::lookup_for_compiler_id(*pack_id, disk_key)?.ok()?;
-                mods.pop().map(Arc::new)
+                let rec = crate::spirv_disk::lookup_for_compiler_id(*pack_id, disk_key)?.ok()?;
+                rec.into_compute().ok().map(|c| Arc::new(c.spirv))
             }),
         }
     }
@@ -1587,22 +1602,18 @@ impl D3D12XRuntime {
             }
         }
         for g in pending {
-            if !rq_skip(g.pso, if g.mesh { "mesh" } else { "graphics" }, &g.vs, &g.fs) {
+            if !rq_skip(g.pso, if g.first.is_mesh() { "mesh" } else { "graphics" }, &g.vs, &g.fs) {
                 let reload: Option<hamlet_vk::SpirvPairReloader> = g
                     .disk_key
                     .filter(|_| crate::spirv_disk::is_readable_for_compiler_id(pack_id))
                     .map(|dk| {
-                        let f: hamlet_vk::SpirvPairReloader = Box::new(move || match crate::spirv_disk::lookup_for_compiler_id(pack_id, &dk) {
-                            Some(Ok(mut mods)) if mods.len() == 2 => {
-                                let fs = mods.pop().unwrap();
-                                let vs = mods.pop().unwrap();
-                                Some((Arc::new(vs), Arc::new(fs)))
-                            }
-                            _ => None,
+                        let f: hamlet_vk::SpirvPairReloader = Box::new(move || {
+                            let p = crate::spirv_disk::lookup_for_compiler_id(pack_id, &dk)?.ok()?.into_program().ok()?;
+                            Some((Arc::new(p.first), Arc::new(p.pixel)))
                         });
                         f
                     });
-                p.pipeline_cache_mut().insert_shared_weak(g.pso, &g.vs, &g.fs, g.state, g.mesh, reload);
+                p.pipeline_cache_mut().insert_program_shared(g.pso, &g.vs, &g.fs, g.state, g.first, reload);
                 if held {
                     if !g.variants.is_empty() {
                         newly_deferred.push((g.pso, Some(g.variants)));
@@ -3243,10 +3254,11 @@ impl D3D12XRuntime {
                 let ps_va = self.resolve_getpc_va(native.ps_uses_getpc, native.ps_host, native.ps_hash, || {
                     native.with_bytecode(|_, ps| self.gpu.code_copy(ps))
                 });
-                match self.compile_cache.get_or_compile_for_sparse(native, vs_va, ps_va, actual_sparse) {
-                    Ok((vs, fs)) => {
+                match self.compile_cache.get_or_compile_program(native, vs_va, ps_va, actual_sparse) {
+                    Ok(crate::gpu::CompiledProgram { pair: (vs, fs), subgroup_size }) => {
                         prog.vs = vs;
                         prog.fs = fs;
+                        prog.first = crate::gpu::first_stage(prog.first.is_mesh(), subgroup_size);
                         prog.compiled_sparse_va = Some(actual_sparse);
                         reconciled_gfx.push(prog);
                         total_rebuilt_gfx += 1;
@@ -3282,9 +3294,10 @@ impl D3D12XRuntime {
                 let code_va = self.resolve_getpc_va(native.cs_uses_getpc, native.cs_host, native.cs_hash, || {
                     native.with_blobs(|cs, _, _, _| self.gpu.code_copy(cs))
                 });
-                match self.compute_cache.get_or_compile_for_sparse(native, &regs, code_va, actual_sparse) {
-                    Ok(new_spv) => {
-                        comp.spirv = new_spv;
+                match self.compute_cache.get_or_compile_compute(native, &regs, code_va, actual_sparse) {
+                    Ok(crate::gpu::CompiledCompute { spirv, subgroup_size }) => {
+                        comp.spirv = spirv;
+                        comp.wave = subgroup_size;
                         comp.compiled_sparse_va = Some(actual_sparse);
                         reconciled_cs.push(comp);
                         total_rebuilt_cs += 1;
@@ -3323,11 +3336,11 @@ impl D3D12XRuntime {
     /// state. Registration is deferred to the next `PresentX` (the presenter is not
     /// re-entrant while it blocks on VSync).
     pub fn register_compiled_graphics_pipeline(&self, pso: *mut c_void, vs_spirv: Vec<u32>, fs_spirv: Vec<u32>, state: GraphicsState) {
-        self.register_compiled_program(pso as usize, Arc::new(vs_spirv), Arc::new(fs_spirv), state, false, Vec::new(), None, None);
+        self.register_compiled_program(pso as usize, Arc::new(vs_spirv), Arc::new(fs_spirv), state, hamlet_vk::FirstStage::Vertex, Vec::new(), None, None);
     }
 
-    /// Register a compiled graphics (`mesh = false`) or NGG program whose modules are shared
-    /// with the caller, with the passes recorded for it (deferred to the next `PresentX`).
+    /// Register a compiled graphics or NGG program (by its `first` stage) whose modules are
+    /// shared with the caller, with the passes recorded for it (deferred to the next `PresentX`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_compiled_program(
         &self,
@@ -3335,19 +3348,21 @@ impl D3D12XRuntime {
         vs: Arc<Vec<u32>>,
         fs: Arc<Vec<u32>>,
         state: GraphicsState,
-        mesh: bool,
+        first: hamlet_vk::FirstStage,
         variants: Vec<crate::recipes::Variant>,
         disk_key: Option<crate::spirv_disk::Key>,
         compiled_sparse_va: Option<bool>,
     ) {
         let mut st = self.presentation.state.lock().unwrap();
-        st.pending_compiled.push(PendingProgram { pso, vs, fs, state, mesh, variants, disk_key, compiled_sparse_va });
+        st.pending_compiled.push(PendingProgram { pso, vs, fs, state, first, variants, disk_key, compiled_sparse_va });
     }
 
     /// Register a compiled NGG program (`MeshEXT` module, fragment module or empty) for the PSO
-    /// proxy `pso` (deferred to the next `PresentX`). Mesh draws with that PSO bound run it.
-    pub fn register_compiled_mesh_pipeline(&self, pso: *mut c_void, ms_spirv: Vec<u32>, fs_spirv: Vec<u32>, state: GraphicsState) {
-        self.register_compiled_program(pso as usize, Arc::new(ms_spirv), Arc::new(fs_spirv), state, true, Vec::new(), None, None);
+    /// proxy `pso` (deferred to the next `PresentX`). Mesh draws with that PSO bound run it, with
+    /// the mesh stage requesting `ms_subgroup_size` (`hamlet_spv::CompiledShader::subgroup_size`).
+    pub fn register_compiled_mesh_pipeline(&self, pso: *mut c_void, ms_spirv: Vec<u32>, fs_spirv: Vec<u32>, state: GraphicsState, ms_subgroup_size: u32) {
+        let first = hamlet_vk::FirstStage::Mesh(crate::gpu::ngg_mesh_stage(ms_subgroup_size));
+        self.register_compiled_program(pso as usize, Arc::new(ms_spirv), Arc::new(fs_spirv), state, first, Vec::new(), None, None);
     }
 
     /// Register a compiled compute program for the PSO proxy `pso` (deferred to the next

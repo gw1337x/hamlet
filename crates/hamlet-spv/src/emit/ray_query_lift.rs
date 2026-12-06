@@ -1544,9 +1544,7 @@ impl SpvBuilder {
 
         let cand_u32 = self.load_var_u32(self.var_rq_cand);
         let has_cand = self.op2(OP_I_NOT_EQUAL, self.ty_bool, cand_u32, c0);
-        let c_sg = self.const_u32(SCOPE_SUBGROUP);
-        let any_cand = self.id();
-        self.body.push(inst(OP_GROUP_NON_UNIFORM_ANY, &[self.ty_bool, any_cand, c_sg, has_cand]));
+        let any_cand = self.wave_any(has_cand);
 
         // Exit proceed loop when no lane in the subgroup yielded a candidate.
         let lbl_handle = self.id();
@@ -1726,33 +1724,9 @@ impl SpvBuilder {
                             self.body.push(inst(OP_LABEL, &[lbl_wf_step]));
 
                             let lo = self.u64_lo(rem);
-                            let lo_nz = self.op2(OP_I_NOT_EQUAL, self.ty_bool, lo, c0);
-                            let lsb_lo = self.id();
-                            self.body.push(inst(
-                                OP_EXT_INST,
-                                &[self.ty_u32, lsb_lo, self.glsl_ext, GLSL_FIND_ILSB, lo],
-                            ));
-                            let leader_lane = if self.wave32 {
-                                self.select(self.ty_u32, lo_nz, lsb_lo, c0)
-                            } else {
-                                let hi = self.u64_hi(rem);
-                                let c32 = self.const_u32(32);
-                                let hi_nz = self.op2(OP_I_NOT_EQUAL, self.ty_bool, hi, c0);
-                                let lsb_hi = self.id();
-                                self.body.push(inst(
-                                    OP_EXT_INST,
-                                    &[self.ty_u32, lsb_hi, self.glsl_ext, GLSL_FIND_ILSB, hi],
-                                ));
-                                let hi_lane_raw = self.op2(OP_I_ADD, self.ty_u32, lsb_hi, c32);
-                                let hi_lane = self.select(self.ty_u32, hi_nz, hi_lane_raw, c0);
-                                self.select(self.ty_u32, lo_nz, lsb_lo, hi_lane)
-                            };
+                            let leader_lane = self.first_active_lane(lo, |s| s.u64_hi(rem));
                             let my_inst = self.load_var_u32(self.var_rq_inst_ptr);
-                            let leader_inst = self.id();
-                            self.body.push(inst(
-                                OP_GROUP_NON_UNIFORM_SHUFFLE,
-                                &[self.ty_u32, leader_inst, c_sg, my_inst, leader_lane],
-                            ));
+                            let leader_inst = self.shuffle(my_inst, leader_lane);
                             let in_rem = self.lane_bit(rem);
                             let same_inst = self.op2(OP_I_EQUAL, self.ty_bool, my_inst, leader_inst);
                             let lane_this = self.op2(OP_LOGICAL_AND, self.ty_bool, in_rem, same_inst);
@@ -2372,19 +2346,6 @@ impl SpvBuilder {
         if let Some(&var) = self.vgpr_vars.get(&v) {
             self.store_var(var, val);
             self.replicate_to_shadows(v, var);
-        }
-    }
-
-    fn read_lane_mask_dst(&mut self, dst: ScalarDst) -> u32 {
-        match dst {
-            ScalarDst::VccLo => self.load_vcc_u64(),
-            ScalarDst::ExecLo => self.load_exec_u64(),
-            ScalarDst::Sgpr(s) => {
-                let lo = self.read_sgpr(s);
-                let hi = if self.wave32 { self.const_u32(0) } else { self.read_sgpr(s + 1) };
-                self.pack_u64(lo, hi)
-            }
-            _ => self.const_u64(0),
         }
     }
 }

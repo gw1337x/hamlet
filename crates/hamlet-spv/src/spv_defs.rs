@@ -62,6 +62,8 @@ pub const BUILTIN_WORKGROUP_ID: u32 = 26;
 pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 pub const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+pub const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+pub const BUILTIN_SUBGROUP_ID: u32 = 40;
 
 // Scopes & Memory Semantics
 pub const SCOPE_DEVICE: u32 = 1;

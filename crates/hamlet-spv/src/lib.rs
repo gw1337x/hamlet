@@ -5,6 +5,10 @@ pub mod spv_defs;
 #[cfg(test)]
 mod p3e_tests;
 #[cfg(test)]
+mod narrow_tests;
+#[cfg(test)]
+mod narrow_emit_tests;
+#[cfg(test)]
 mod p3g_tests;
 #[cfg(test)]
 mod p3k2_tests;
@@ -30,14 +34,30 @@ mod m4_tests;
 #[cfg(test)]
 mod m6_tests;
 #[cfg(test)]
+mod default_on_tests;
+#[cfg(test)]
+mod module_record;
+#[cfg(test)]
+mod rollback_suite_tests;
+#[cfg(test)]
+mod direct_mesh_tests;
+#[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
 mod p3b_tests;
 #[cfg(test)]
 mod sparse_va_tests;
+#[cfg(test)]
+mod subgroup_size_tests;
+#[cfg(test)]
+mod wave_geometry_tests;
 
+pub use emit::MESH_SUBGROUP_SIZE;
 use emit::EmitError;
-use hamlet_ir::{CompileOptions, IrError, ShaderStage, lower_program};
+use hamlet_ir::{
+    CompileOptions, IrError, IrModule, MeshExportPlan, NarrowReport, ShaderAbi, ShaderStage,
+    lower_program, mesh_export_plan,
+};
 use hamlet_rdna::{DecodeError, decode_program};
 use std::cell::Cell;
 use std::io::Write;
@@ -54,13 +74,22 @@ thread_local! {
     static SPV_FAST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static SPV_DIAG_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static SPARSE_VA_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static DIRECT_MESH_EXPORT_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static NARROW_WAVE32_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 fn env_flag(name: &str, cell: &'static OnceLock<bool>) -> bool {
     *cell.get_or_init(|| std::env::var(name).is_ok_and(|v| v == "1"))
 }
 
-fn parse_sparse_va_env(val: Option<&str>) -> bool {
+/// Default-on flag (`HAMLET_SPARSE_VA`, `HAMLET_DIRECT_MESH_EXPORT`, `HAMLET_NARROW_WAVE32`):
+/// on when unset; only `0` / `false` / `off` / `no` (trimmed, any case) turn it off.
+fn env_flag_default_on(name: &str, cell: &'static OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| parse_default_on_env(std::env::var(name).ok().as_deref()))
+}
+
+/// Value parser of [`env_flag_default_on`] (`None` = variable unset).
+fn parse_default_on_env(val: Option<&str>) -> bool {
     !val.is_some_and(|v| {
         let t = v.trim();
         t == "0"
@@ -137,18 +166,38 @@ pub fn set_spv_opt_override(fast: Option<bool>, diag: Option<bool>) {
     SPV_DIAG_OVERRIDE.with(|c| c.set(diag));
 }
 
-/// Process-wide runtime sparse VA mode synchronized across ALL threads (main thread, title
-/// threads, background shader compile workers, and `hamlet-cli warm` workers):
-/// `0` = unset (follow `HAMLET_SPARSE_VA` env), `1` = forced off (legacy PT), `2` = forced on.
-static SPARSE_VA_RUNTIME_MODE: AtomicU8 = AtomicU8::new(0);
+/// A process-wide `Option<bool>` shared by every thread (stored as `0` = `None`,
+/// `1` = `Some(false)`, `2` = `Some(true)`; release store, acquire load).
+struct AtomicOptionBool(AtomicU8);
 
-fn decode_sparse_va_runtime_mode() -> Option<bool> {
-    match SPARSE_VA_RUNTIME_MODE.load(Ordering::Acquire) {
-        1 => Some(false),
-        2 => Some(true),
-        _ => None,
+impl AtomicOptionBool {
+    const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    fn load(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn store(&self, v: Option<bool>) {
+        let encoded = match v {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.0.store(encoded, Ordering::Release);
     }
 }
+
+/// Process-wide runtime sparse VA mode synchronized across ALL threads (main thread, title
+/// threads, background shader compile workers, and `hamlet-cli warm` workers):
+/// `None` = unset (follow `HAMLET_SPARSE_VA` env), `Some(false)` = forced off (legacy PT),
+/// `Some(true)` = forced on.
+static SPARSE_VA_RUNTIME_MODE: AtomicOptionBool = AtomicOptionBool::new();
 
 /// `HAMLET_SPARSE_VA` (default `1` / ON): lower guest buffer addresses through the 512-byte Dual
 /// **Chunk Table** (`32 × 2 GiB` hardware **Sparse VA Chunk** RW + RO arrays) instead of the 8 MiB
@@ -163,10 +212,8 @@ pub fn sparse_va_enabled() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     SPARSE_VA_OVERRIDE
         .with(Cell::get)
-        .or_else(decode_sparse_va_runtime_mode)
-        .unwrap_or_else(|| {
-            *ENV.get_or_init(|| parse_sparse_va_env(std::env::var("HAMLET_SPARSE_VA").ok().as_deref()))
-        })
+        .or_else(|| SPARSE_VA_RUNTIME_MODE.load())
+        .unwrap_or_else(|| env_flag_default_on("HAMLET_SPARSE_VA", &ENV))
 }
 
 /// Set the process-wide runtime sparse VA mode across ALL threads (`Some(true)` = sparse
@@ -178,12 +225,7 @@ pub fn sparse_va_enabled() -> bool {
 /// `!has_sparse_va` or `HAMLET_VRAM_MIRROR=0`). Thread-local [`set_sparse_va_override`]
 /// takes precedence over this setting.
 pub fn set_sparse_va_runtime_mode(mode: Option<bool>) {
-    let encoded = match mode {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    SPARSE_VA_RUNTIME_MODE.store(encoded, Ordering::Release);
+    SPARSE_VA_RUNTIME_MODE.store(mode);
 }
 
 /// Override [`sparse_va_enabled`] on this thread (`None` = back to runtime mode / environment).
@@ -192,27 +234,145 @@ pub fn set_sparse_va_override(on: Option<bool>) {
     SPARSE_VA_OVERRIDE.with(|c| c.set(on));
 }
 
+/// Scoped thread-local override of one codegen switch for tests: `set` replaces the override
+/// and drop restores the previous one. [`SparseVaGuard`], [`DirectMeshExportGuard`] and
+/// [`NarrowWave32Guard`] are its instances.
 #[cfg(test)]
-pub(crate) struct SparseVaGuard(Option<bool>);
+pub(crate) struct OverrideGuard<F: OverrideFlag> {
+    prev: Option<bool>,
+    flag: std::marker::PhantomData<F>,
+}
+
+/// The thread-local override cell of one switch ([`OverrideGuard`]).
+#[cfg(test)]
+pub(crate) trait OverrideFlag {
+    fn cell() -> &'static std::thread::LocalKey<Cell<Option<bool>>>;
+}
 
 #[cfg(test)]
-impl SparseVaGuard {
+impl<F: OverrideFlag> OverrideGuard<F> {
     pub(crate) fn set(on: bool) -> Self {
-        let prev = SPARSE_VA_OVERRIDE.with(|c| c.replace(Some(on)));
-        Self(prev)
+        Self { prev: F::cell().with(|c| c.replace(Some(on))), flag: std::marker::PhantomData }
     }
 }
 
 #[cfg(test)]
-impl Drop for SparseVaGuard {
+impl<F: OverrideFlag> Drop for OverrideGuard<F> {
     fn drop(&mut self) {
-        SPARSE_VA_OVERRIDE.with(|c| c.set(self.0));
+        F::cell().with(|c| c.set(self.prev));
     }
 }
+
+macro_rules! override_guard {
+    ($(#[$doc:meta])* $guard:ident, $flag:ident, $cell:ident) => {
+        #[cfg(test)]
+        pub(crate) enum $flag {}
+
+        #[cfg(test)]
+        impl OverrideFlag for $flag {
+            fn cell() -> &'static std::thread::LocalKey<Cell<Option<bool>>> {
+                &$cell
+            }
+        }
+
+        $(#[$doc])*
+        #[cfg(test)]
+        pub(crate) type $guard = OverrideGuard<$flag>;
+    };
+}
+
+override_guard!(
+    /// Scoped [`set_sparse_va_override`].
+    SparseVaGuard, SparseVaFlag, SPARSE_VA_OVERRIDE
+);
+
+/// `HAMLET_DIRECT_MESH_EXPORT` (M7-V3 **Direct Mesh Export**, default **on**;
+/// `HAMLET_DIRECT_MESH_EXPORT=0` / `false` / `off` / `no` is the rollback): a Mesh GS whose
+/// [`hamlet_ir::mesh_export_plan`] is `Direct` lowers `exp` straight into its `MeshEXT` outputs
+/// after one workgroup-uniform `OpSetMeshOutputsEXT`, without the per-attribute Workgroup
+/// `[vec4; 128]` staging (`emit/mesh.rs`). `Staged` shaders, and every shader with the flag off,
+/// keep the M7-V2 staged lowering bit for bit. A thread-local
+/// [`set_direct_mesh_export_override`] replaces the environment.
+///
+/// The four wave/mesh switches are independent:
+/// - `HAMLET_DIRECT_MESH` (`hamlet-d3d12x`): forwards guest `DispatchMesh` draws to
+///   `vkCmdDrawMeshTasks*` (the M6 mesh pipeline path). It decides *whether* mesh pipelines run.
+/// - `HAMLET_COMPUTE_WAVE32` (`hamlet-d3d12x`): runs guest-native Wave32 compute programs as
+///   Wave32 with their own 32-bit lane masks.
+/// - `HAMLET_DIRECT_MESH_EXPORT` (this flag): *how* a mesh module writes its outputs.
+/// - `HAMLET_NARROW_WAVE32` ([`narrow_wave32_enabled`]): runs verified guest Wave64 compute
+///   programs on host subgroups of 32. Compute only (spec A5): mesh never narrows.
+pub fn direct_mesh_export_enabled() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    DIRECT_MESH_EXPORT_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or_else(|| env_flag_default_on("HAMLET_DIRECT_MESH_EXPORT", &ENV))
+}
+
+/// Override [`direct_mesh_export_enabled`] on this thread (`None` = back to the environment).
+/// For tests and offline A/B tools that compile both lowerings in one process.
+pub fn set_direct_mesh_export_override(on: Option<bool>) {
+    DIRECT_MESH_EXPORT_OVERRIDE.with(|c| c.set(on));
+}
+
+override_guard!(
+    /// Scoped [`set_direct_mesh_export_override`].
+    DirectMeshExportGuard, DirectMeshExportFlag, DIRECT_MESH_EXPORT_OVERRIDE
+);
+
+/// Device support for `requiredSubgroupSize = 32` on the `COMPUTE` stage, snapshotted from
+/// `hamlet_vk::DeviceCaps::supports_required_subgroup32` by the runtime / warm initialization:
+/// `None` = unknown (no device seen: never narrow), `Some(false)` = unsupported,
+/// `Some(true)` = supported.
+static NARROW_WAVE32_COMPUTE_CAP: AtomicOptionBool = AtomicOptionBool::new();
+
+/// `HAMLET_NARROW_WAVE32` (M7-V3 **Wave32 Narrowing**, default **on**;
+/// `HAMLET_NARROW_WAVE32=0` / `false` / `off` / `no` is the rollback): the user asked for
+/// narrowing. See [`narrow_wave32_enabled`] for when it applies.
+pub fn narrow_wave32_requested() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    env_flag_default_on("HAMLET_NARROW_WAVE32", &ENV)
+}
+
+/// Record whether the device supports required subgroup size 32 for compute (`None` = unknown).
+/// Called with the device capability before any compute shader compiles, so
+/// [`codegen_variant`] and the compiles agree.
+pub fn set_narrow_wave32_compute_capability(supported: Option<bool>) {
+    NARROW_WAVE32_COMPUTE_CAP.store(supported);
+}
+
+/// M7-V3 **Wave32 Narrowing** is on: [`narrow_wave32_requested`] (default on) **and** the device
+/// supports required subgroup size 32 for compute ([`set_narrow_wave32_compute_capability`]; no
+/// device seen yet = off). A guest Wave64 compute program that `hamlet_ir::can_narrow_wave32`
+/// accepts is then lowered with the `Narrowed64on32` wave geometry and reports
+/// `subgroup_size = 32`; rejected programs, mesh shaders (never narrowed in M7-V3, spec A5) and
+/// every program with the switch off lower exactly as in M7-V2. A thread-local
+/// [`set_narrow_wave32_override`] replaces the whole predicate.
+///
+/// Not to be confused with `HAMLET_COMPUTE_WAVE32` (`hamlet-d3d12x`: guest-native Wave32
+/// compute programs, which keep their own lane masks), `HAMLET_DIRECT_MESH` (`DispatchMesh`
+/// forwarding) or `HAMLET_DIRECT_MESH_EXPORT` (mesh output lowering); see
+/// [`direct_mesh_export_enabled`] for all four.
+pub fn narrow_wave32_enabled() -> bool {
+    NARROW_WAVE32_OVERRIDE.with(Cell::get).unwrap_or_else(|| {
+        narrow_wave32_requested() && NARROW_WAVE32_COMPUTE_CAP.load() == Some(true)
+    })
+}
+
+/// Override [`narrow_wave32_enabled`] on this thread (`None` = back to environment + device
+/// capability). For tests and offline A/B tools that compile both lowerings in one process.
+pub fn set_narrow_wave32_override(on: Option<bool>) {
+    NARROW_WAVE32_OVERRIDE.with(|c| c.set(on));
+}
+
+override_guard!(
+    /// Scoped [`set_narrow_wave32_override`].
+    NarrowWave32Guard, NarrowWave32Flag, NARROW_WAVE32_OVERRIDE
+);
 
 /// Monotonic codegen epoch mixed into [`codegen_variant`] whenever SPIR-V lowering changes
-/// (Phase M7-V2.5: dual RW+RO 512-byte **Chunk Table** restoring K$-cached scalar SMEM `s_load_*`).
-const CODEGEN_EPOCH: u64 = 6;
+/// (Phase M7-V3: Direct Mesh Export, bit 6, and Wave32 Narrowing; no Epoch-6 module is read).
+const CODEGEN_EPOCH: u64 = 7;
 
 /// [`codegen_variant`] computed with an explicit `sparse_va` snapshot (so an in-flight compile
 /// job stays bound to one variant even if process-wide runtime mode changes concurrently).
@@ -223,6 +383,8 @@ pub fn codegen_variant_for_sparse_va(sparse_va: bool) -> u64 {
         | ((spv_fast_enabled() as u64) << 3)
         | ((spv_diag_enabled() as u64) << 4)
         | ((sparse_va as u64) << 5)
+        | ((direct_mesh_export_enabled() as u64) << 6)
+        | ((narrow_wave32_enabled() as u64) << 7)
         | (CODEGEN_EPOCH << 8)
 }
 
@@ -285,6 +447,34 @@ pub struct CompiledShader {
     /// Disagreement between hardware `explicit_wave32` and the single-lane code heuristic:
     /// `Some((hw_wave32, heuristic_wave32))`.
     pub ps_w32_disagreement: Option<(bool, bool)>,
+    /// Subgroup size the module's pipeline stage must request (`requiredSubgroupSize`): 64 or
+    /// 32 for compute and mesh, 0 = the module does not depend on it (vertex, pixel; a pixel
+    /// stage's Wave32 request is decided at pipeline creation from its subgroup-op use). Compute
+    /// reports the host subgroup size it was lowered for (the guest wave size, or 32 when
+    /// [`Self::narrowed`]); mesh reports 64 (one guest wave64 per subgroup, never narrowed).
+    pub subgroup_size: u32,
+    /// Lowered as a Wave32-narrowed compute module ([`narrow_wave32_enabled`] and an `Ok`
+    /// [`Self::narrow_wave32`] verdict): a guest Wave64 program on 32-lane subgroups.
+    pub narrowed: bool,
+    /// Mesh stage: the Direct Mesh Export verdict ([`hamlet_ir::mesh_export_plan`]). The module
+    /// uses the direct lowering when this is `Direct` and [`direct_mesh_export_enabled`] was on
+    /// for the compile. `None` for every other stage.
+    pub mesh_export_plan: Option<MeshExportPlan>,
+    /// Static Wave32 Narrowing verdict ([`narrow_wave32_verdict`]), for every guest Wave64 mesh
+    /// or compute program. A compute module is narrowed when it is `Ok` and
+    /// [`narrow_wave32_enabled`] (see [`Self::narrowed`]).
+    pub narrow_wave32: Option<NarrowReport>,
+}
+
+/// Static Wave32 Narrowing verdict for a lowered program: `Some` for a guest Wave64 mesh or
+/// compute program (no ABI = compute, as in emission), `None` for every other program.
+pub fn narrow_wave32_verdict(ir: &IrModule, opts: &CompileOptions) -> Option<NarrowReport> {
+    let abi = opts
+        .abi
+        .unwrap_or_else(|| ShaderAbi::from_pgm_rsrc(ShaderStage::Compute, 0, 0, false));
+    let wave64 = !abi.explicit_wave32.unwrap_or(abi.wave32);
+    (wave64 && matches!(abi.stage, ShaderStage::Compute | ShaderStage::Mesh))
+        .then(|| hamlet_ir::narrow_wave32_report(ir, &abi))
 }
 
 /// Full pipeline: raw RDNA 2 machine words -> decoded Program -> IR -> SPIR-V 1.6 word stream.
@@ -294,6 +484,18 @@ pub fn compile_rdna_to_spirv(
 ) -> Result<CompiledShader, SpvError> {
     let prog = decode_program(words)?;
     let ir = lower_program(&prog, opts)?;
+    let narrow_wave32 = narrow_wave32_verdict(&ir, opts);
+    // Whether an accepted program narrows (compute only, spec A5) is the emitter's
+    // `WaveGeometry::select`.
+    let narrow_masked_zero_tests = narrow_wave32
+        .as_ref()
+        .filter(|r| r.verdict == hamlet_ir::NarrowVerdict::Ok && narrow_wave32_enabled())
+        .map(|r| &r.masked_zero_tests);
+    let mesh_export_plan = opts
+        .abi
+        .as_ref()
+        .is_some_and(|a| a.stage == ShaderStage::Mesh)
+        .then(|| mesh_export_plan(&ir));
     let emit::EmittedModule {
         spirv,
         resources,
@@ -302,8 +504,12 @@ pub fn compile_rdna_to_spirv(
         wave32,
         ps_w32_disagreement,
         uses_ray_query,
-    } = emit::try_emit_module_full(&ir, opts)?;
+        narrowed,
+        subgroup_size,
+    } = emit::try_emit_module_narrowed(&ir, opts, narrow_masked_zero_tests)?;
     Ok(CompiledShader {
+        subgroup_size,
+        narrowed,
         spirv,
         resources,
         inline_samplers,
@@ -316,6 +522,8 @@ pub fn compile_rdna_to_spirv(
         uses_float_controls2: opts.enable_float_controls2 && ir.uses_fp_ops,
         rdna_instruction_count: ir.instruction_count,
         block_count: ir.blocks.len(),
+        narrow_wave32,
+        mesh_export_plan,
     })
 }
 
